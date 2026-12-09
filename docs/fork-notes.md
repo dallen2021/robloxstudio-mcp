@@ -90,3 +90,5 @@ After it passes:
 Patch checklist after each merge: `invoke` in `server.ts` still calls `pinGuard.check`; any new Studio tool has `instance_id` in its schema (the `tool-schema` test enforces this, and `place-pin.test.ts` then covers it); `plugin-installer.ts` still has no download path; `Communication.ts` `checkForUpdates` is still a no-op; `/health` still redacts; the catalog budgets in `mcp-runtime.test.ts` stay upstream's plus about 2,000 characters for our three tools.
 
 Known conflict spots: the four `package.json` versions and `package-lock.json` (handled by the script), the catalog counts and budgets in `mcp-runtime.test.ts`, and the imports in `mcp-runtime.ts`.
+
+Deployed `3.6.0-dallen.1` (server build + `MCPPlugin.rbxmx` in `~/Documents/Roblox/Plugins`, backup `~/Documents/Roblox/plugin-backups/Plugins-20261209T200605Z`) and live-checked on 2026-12-09.
