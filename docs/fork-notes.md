@@ -1,6 +1,6 @@
 # dallen fork notes
 
-This is Daniel's fork of [Chrrxs/robloxstudio-mcp](https://github.com/Chrrxs/robloxstudio-mcp) (MIT), branched from upstream `main` at v3.2.1 (`90e49b9`) and last synced with v3.4.2 (`3efee60`, 2026-11-01). Work lives on the `daniel/main` branch of [dallen2021/robloxstudio-mcp](https://github.com/dallen2021/robloxstudio-mcp/tree/daniel/main). Fork versions carry a suffix: **`3.4.2-dallen.1`**. The server and the Studio plugin must be the same build (the plugin's `/ready` handshake rejects a version mismatch), so both are built from this checkout and nothing is ever fetched from npm or GitHub releases.
+This is Daniel's fork of [Chrrxs/robloxstudio-mcp](https://github.com/Chrrxs/robloxstudio-mcp) (MIT), branched from upstream `main` at v3.2.1 (`90e49b9`) and last synced with `upstream/main` at v3.6.0 + 2 post-release fixes (`2a7be5d`, 2026-12-09). Work lives on the `daniel/main` branch of [dallen2021/robloxstudio-mcp](https://github.com/dallen2021/robloxstudio-mcp/tree/daniel/main). Fork versions carry a suffix: **`3.6.0-dallen.1`**. The server and the Studio plugin must be the same build (the plugin's `/ready` handshake rejects a version mismatch), so both are built from this checkout and nothing is ever fetched from npm or GitHub releases.
 
 Why the fork exists: several AI agents (Claude Code, Codex) share one Mac and one Studio install. Each agent runs its own stdio server; upstream lets any of them address any open place by `instance_id`. The evaluation that led here is `docs/handoffs/robloxstudio-mcp-evaluation-2026-10-18.md` in the RobloxDev workspace.
 
@@ -12,6 +12,7 @@ Why the fork exists: several AI agents (Claude Code, Codex) share one Mac and on
 | **Token-gated `/health` detail** | `http-server.ts` | Tokenless callers get liveness only (status, version, counts); place names, instance ids and peers need `X-MCP-Auth`. `ROBLOX_STUDIO_PUBLIC_HEALTH=1` restores upstream output (upstream's native e2e tests read it). `scripts/studio-lifecycle.mjs` now sends the token. |
 | **macOS `manage_instance close` refuses cleanly** | `studio-instance-manager.ts` (`MacStudioCloseUnsupportedError`) | Studio on macOS ignores SIGTERM; upstream timed out after 10 s and left the process running. Now it fails at once, signals nothing, and says to use `tools/studio-background/studio.sh close <place>` (or `discard` for a QA copy). Launch and status still work. |
 | **Read-only DataStore tools** `read_datastore`, `list_datastore_keys` | `opencloud-client.ts`, `tools/index.ts` | Ported from roblox-studio-mcp 0.3. Need `ROBLOX_OPEN_CLOUD_API_KEY` (DataStore read scope). No write/delete tools by design. |
+| **Optional `upload_asset` `assetPrivacy`** | `opencloud-client.ts`, `tools/definitions.ts`, `tools/index.ts`, `http-server.ts` | Opt-in `assetPrivacy: "OpenUse"` sent in Open Cloud `POST /assets/v1/assets` `creationContext` (omitted by default; irreversible, only for approved group game listing images). Bypasses cookie upload when set. |
 | **Version-pinned, local-only plugin install** | root and package `package.json` versions, `plugin-installer.ts`, `studio-plugin/src/modules/Communication.ts` | `--install-plugin` no longer downloads from `chrrxs/robloxstudio-mcp` releases; a missing local build is an error with the build command. The plugin's npm "update available" check is removed (upstream's `latest` always looks newer than a `-dallen` build and would not match the server). |
 
 Upstream tests changed only where the fork changes behaviour (catalog size/budget counts for the three new tools, the removed download path, the skipped macOS SIGTERM-close tests). New tests: `packages/core/src/__tests__/place-pin.test.ts`.
@@ -48,7 +49,7 @@ cd /Users/daniel/Desktop/RobloxDev/robloxstudio-mcp-fork
 npm ci --ignore-scripts                      # root workspaces
 npm --prefix studio-plugin ci --ignore-scripts
 npm run build                                # server: packages/*/dist
-npm run build:plugin:artifact                # plugin: studio-plugin/MCPPlugin.rbxmx (3.4.2-dallen.1), no install
+npm run build:plugin:artifact                # plugin: studio-plugin/MCPPlugin.rbxmx (3.6.0-dallen.1), no install
 npm test -w packages/core                    # unit tests
 mkdir -p ~/Documents/Roblox/plugin-backups && cp -Rp ~/Documents/Roblox/Plugins ~/Documents/Roblox/plugin-backups/Plugins-$(date -u +%Y%m%dT%H%M%SZ)   # back up first
 node packages/robloxstudio-mcp/dist/index.js --install-bundled-plugin   # -> ~/Documents/Roblox/Plugins/MCPPlugin.rbxmx
@@ -67,7 +68,7 @@ The first process binds `127.0.0.1:58741` (primary); later ones run in proxy mod
 
 ## Bumping the fork version
 
-Change `"version"` in `package.json`, `packages/core/package.json`, `packages/robloxstudio-mcp/package.json`, `packages/robloxstudio-mcp-inspector/package.json` and the matching `package-lock.json` entries (e.g. `3.4.2-dallen.2`), rebuild both server and plugin, reinstall the plugin, and restart Studio processes and agent sessions. A server and plugin from different builds will refuse to connect.
+Change `"version"` in `package.json`, `packages/core/package.json`, `packages/robloxstudio-mcp/package.json`, `packages/robloxstudio-mcp-inspector/package.json` and the matching `package-lock.json` entries (e.g. `3.6.0-dallen.2`), rebuild both server and plugin, reinstall the plugin, and restart Studio processes and agent sessions. A server and plugin from different builds will refuse to connect.
 
 ## Syncing with upstream
 

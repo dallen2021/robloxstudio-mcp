@@ -6498,8 +6498,13 @@ export class RobloxStudioTools {
     displayName: string,
     description?: string,
     userId?: string,
-    groupId?: string
+    groupId?: string,
+    assetPrivacy?: string,
   ) {
+    // dallen fork: opt-in Open Cloud creationContext.assetPrivacy (default off/omitted).
+    if (assetPrivacy !== undefined && assetPrivacy !== 'OpenUse') {
+      throw new Error(`Invalid assetPrivacy ${JSON.stringify(assetPrivacy)}: only "OpenUse" is supported (omit for default private upload).`);
+    }
     // Non-blocking and bounded: a FIFO cannot stall the server and an
     // oversized file is rejected before it is read or uploaded.
     const limitBytes = openCloudAssetUploadLimitBytes(assetType);
@@ -6512,7 +6517,7 @@ export class RobloxStudioTools {
     const fileName = path.basename(filePath);
     const resolvedCreator = resolveUploadCreator(userId, groupId);
 
-    if (assetType === 'Decal' && this.cookieClient.hasCookie()) {
+    if (assetType === 'Decal' && this.cookieClient.hasCookie() && assetPrivacy === undefined) {
       const result = await this.cookieClient.uploadImage({
         fileContent,
         fileName,
@@ -6538,7 +6543,7 @@ export class RobloxStudioTools {
     }
 
     if (!this.openCloudClient.hasApiKey()) {
-      const cookieHint = assetType === 'Decal'
+      const cookieHint = assetType === 'Decal' && assetPrivacy === undefined
         ? ' Alternatively, set ROBLOSECURITY to use cookie auth.'
         : '';
       throw new Error(
@@ -6558,7 +6563,10 @@ export class RobloxStudioTools {
         assetType: assetType as 'Audio' | 'Decal' | 'Model' | 'Animation' | 'Video',
         displayName,
         description: description || '',
-        creationContext: { creator },
+        creationContext: {
+          creator,
+          ...(assetPrivacy ? { assetPrivacy } : {}),
+        },
       },
       fileContent,
       fileName

@@ -1647,6 +1647,11 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
         groupId: {
           type: 'string',
           description: 'Creator group ID; replaces env defaults and wins over userId'
+        },
+        assetPrivacy: {
+          type: 'string',
+          enum: ['OpenUse'],
+          description: 'Optional Open Cloud creationContext.assetPrivacy (irreversible; omit unless approved).'
         }
       },
       required: ['filePath', 'assetType', 'displayName']

@@ -58,6 +58,7 @@ export type {
   CreatorInfo,
   VotingInfo,
   ThumbnailResponse,
+  AssetPrivacy,
   AssetUploadRequest,
   AssetOperationResponse,
   AssetVersionInfo,

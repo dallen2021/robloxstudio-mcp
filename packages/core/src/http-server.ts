@@ -353,7 +353,7 @@ export const TOOL_HANDLERS: Record<string, ToolHandler> = {
     body.includeAudio,
     body.maxAudioPreviews,
   ),
-  upload_asset: (tools, body) => tools.uploadAsset(body.filePath, body.assetType, body.displayName, body.description, body.userId, body.groupId),
+  upload_asset: (tools, body) => tools.uploadAsset(body.filePath, body.assetType, body.displayName, body.description, body.userId, body.groupId, body.assetPrivacy),
   capture_screenshot: (tools, body) => tools.captureScreenshot(body.instance_id, body.format, body.quality, {
     frames: body.frames,
     interval_ms: body.interval_ms,

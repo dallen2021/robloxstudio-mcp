@@ -94,6 +94,7 @@ export interface ThumbnailResponse {
 }
 
 export type AssetType = 'Audio' | 'Decal' | 'Model' | 'Animation' | 'Video';
+export type AssetPrivacy = 'OpenUse';
 
 export interface AssetUploadRequest {
   assetType: AssetType;
@@ -104,6 +105,8 @@ export interface AssetUploadRequest {
       userId?: string;
       groupId?: string;
     };
+    // dallen fork: opt-in Open Cloud creationContext.assetPrivacy (default omitted).
+    assetPrivacy?: AssetPrivacy;
   };
 }
 

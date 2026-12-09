@@ -233,3 +233,87 @@ describe('macOS manage_instance close', () => {
     }
   });
 });
+
+describe('upload_asset assetPrivacy (dallen fork)', () => {
+  let dir: string;
+  let imgPath: string;
+  let tools: RobloxStudioTools;
+
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fork-upload-privacy-'));
+    imgPath = path.join(dir, 'icon.png');
+    fs.writeFileSync(imgPath, Buffer.from('not-a-real-png'));
+    tools = new RobloxStudioTools(new BridgeService());
+  });
+
+  afterEach(async () => {
+    await tools.dispose();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  test('omits assetPrivacy by default', async () => {
+    const createAsset = jest.fn(async () => ({ done: true, response: { assetId: '10' } }));
+    (tools as unknown as Record<string, unknown>).cookieClient = { hasCookie: () => false };
+    (tools as unknown as Record<string, unknown>).openCloudClient = { hasApiKey: () => true, createAsset };
+    (tools as unknown as Record<string, unknown>).resolveImageId = jest.fn(async () => '11');
+
+    await tools.uploadAsset(imgPath, 'Decal', 'Icon', 'desc', undefined, '352660300');
+    expect(createAsset).toHaveBeenCalledWith(
+      {
+        assetType: 'Decal',
+        displayName: 'Icon',
+        description: 'desc',
+        creationContext: { creator: { groupId: '352660300' } },
+      },
+      expect.any(Buffer),
+      'icon.png',
+    );
+  });
+
+  test('passes creationContext.assetPrivacy="OpenUse" through Open Cloud and skips cookie upload', async () => {
+    const createAsset = jest.fn(async () => ({ done: true, response: { assetId: '10' } }));
+    const uploadImage = jest.fn();
+    (tools as unknown as Record<string, unknown>).cookieClient = { hasCookie: () => true, uploadImage };
+    (tools as unknown as Record<string, unknown>).openCloudClient = { hasApiKey: () => true, createAsset };
+    (tools as unknown as Record<string, unknown>).resolveImageId = jest.fn(async () => '11');
+
+    await tools.uploadAsset(imgPath, 'Decal', 'Icon', 'desc', undefined, '352660300', 'OpenUse');
+    expect(uploadImage).not.toHaveBeenCalled();
+    expect(createAsset).toHaveBeenCalledWith(
+      {
+        assetType: 'Decal',
+        displayName: 'Icon',
+        description: 'desc',
+        creationContext: { creator: { groupId: '352660300' }, assetPrivacy: 'OpenUse' },
+      },
+      expect.any(Buffer),
+      'icon.png',
+    );
+  });
+
+  test('rejects unsupported assetPrivacy values', async () => {
+    await expect(
+      tools.uploadAsset(imgPath, 'Decal', 'Icon', 'desc', undefined, '352660300', 'Private'),
+    ).rejects.toThrow('Invalid assetPrivacy');
+  });
+});
+
+describe('get_connected_instances rejectedInstances filtering (dallen fork)', () => {
+  test('only surfaces version rejections for pinned places', () => {
+    const bridge = new BridgeService();
+    bridge.recordVersionRejection({
+      peerId: 'p1', instanceId: 'i1', role: 'edit', placeId: 0, placeName: 'MyGame.rbxl', dataModelName: 'MyGame',
+      pluginVersion: '3.4.2-dallen.1', pluginVariant: 'main', serverVersion: '3.6.0-dallen.1',
+    });
+    bridge.recordVersionRejection({
+      peerId: 'p2', instanceId: 'i2', role: 'edit', placeId: 0, placeName: 'OtherGame.rbxl', dataModelName: 'OtherGame',
+      pluginVersion: '3.4.2-dallen.1', pluginVariant: 'main', serverVersion: '3.6.0-dallen.1',
+    });
+    const pinned = guard({ ROBLOX_STUDIO_PLACE: 'MyGame*' }).filterConnectedInstances(bridge);
+    expect(pinned.rejectedInstances).toHaveLength(1);
+    expect((pinned.rejectedInstances as Array<{ placeName: string }>)[0].placeName).toBe('MyGame.rbxl');
+
+    const locked = guard({ ROBLOX_STUDIO_REQUIRE_PIN: '1' }).filterConnectedInstances(bridge);
+    expect(locked.rejectedInstances).toBeUndefined();
+  });
+});

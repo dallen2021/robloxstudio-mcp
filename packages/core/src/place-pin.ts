@@ -272,7 +272,7 @@ export class PlacePinGuard {
       : { instanceIds: new Set<string>(), groupIds: new Set<string>() };
     const rejectedInstances = this.state.kind === 'pinned'
       ? bridge.getVersionRejections()
-          .filter((rejection) => this.acceptsPlace(rejection.placeName, undefined))
+          .filter((rejection) => this.acceptsPlace(rejection.placeName, rejection.placeId))
           .map(formatRejection)
       : [];
     return {

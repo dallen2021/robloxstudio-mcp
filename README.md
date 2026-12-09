@@ -1,8 +1,8 @@
-> **dallen fork (3.4.2-dallen.1)** of [Chrrxs/robloxstudio-mcp](https://github.com/Chrrxs/robloxstudio-mcp). Details: [docs/fork-notes.md](docs/fork-notes.md).
+> **dallen fork (3.6.0-dallen.1)** of [Chrrxs/robloxstudio-mcp](https://github.com/Chrrxs/robloxstudio-mcp). Details: [docs/fork-notes.md](docs/fork-notes.md).
 >
-> **Upstream:** `https://github.com/Chrrxs/robloxstudio-mcp` (remote `upstream`, push disabled), last synced at v3.4.2. Sync with `npm run sync-upstream -- --check` to see what is new, then `npm run sync-upstream` to merge the latest release into a `sync/upstream-<tag>` branch in its own worktree and run the build, the tests, an offline MCP smoke test and the plugin build. Deploying is a separate step (see the fork notes).
+> **Upstream:** `https://github.com/Chrrxs/robloxstudio-mcp` (remote `upstream`, push disabled), last synced with `upstream/main` at v3.6.0 + `2a7be5d`. Sync with `npm run sync-upstream -- --check` to see what is new, then `npm run sync-upstream` to merge the latest release into a `sync/upstream-<tag>` branch in its own worktree and run the build, the tests, an offline MCP smoke test and the plugin build. Deploying is a separate step (see the fork notes).
 >
-> **Our patches:** per-agent place pinning (`pin_place`, `ROBLOX_STUDIO_PLACE`, `ROBLOX_STUDIO_REQUIRE_PIN`); token-gated `/health` detail; macOS `manage_instance close` refuses cleanly; read-only DataStore tools (`read_datastore`, `list_datastore_keys`); local-only, version-pinned plugin install with no update check; the sync and smoke scripts.
+> **Our patches:** per-agent place pinning (`pin_place`, `ROBLOX_STUDIO_PLACE`, `ROBLOX_STUDIO_REQUIRE_PIN`); token-gated `/health` detail; macOS `manage_instance close` refuses cleanly; read-only DataStore tools (`read_datastore`, `list_datastore_keys`); optional `assetPrivacy: "OpenUse"` on `upload_asset` (default off); local-only, version-pinned plugin install with no update check; the sync and smoke scripts.
 
 # Roblox Studio MCP
 
