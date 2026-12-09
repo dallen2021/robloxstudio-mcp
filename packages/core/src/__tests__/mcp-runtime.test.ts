@@ -13,6 +13,7 @@ import {
 } from '../mcp-runtime.js';
 import { getReadOnlyTools, TOOL_DEFINITIONS } from '../tools/definitions.js';
 import type { RobloxStudioTools } from '../tools/index.js';
+import { ReferenceUploadError } from '../tools/reference-uploads.js';
 
 type JsonObject = Record<string, unknown>;
 
@@ -246,6 +247,18 @@ describe('MCP v2 tool runtime', () => {
     });
   });
 
+  test('keeps reference upload failure codes without logging them as tool failures', () => {
+    const consoleError = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      const error = new ReferenceUploadError(`Reference image upload for operation job has an unknown outcome: ${'x'.repeat(600)}`, 'reference_upload_unknown');
+      const body = publicToolErrorBody('generate_model', error);
+      expect(body).toEqual({ error: 'reference_upload_unknown', message: error.message.slice(0, 500) });
+      expect(consoleError).not.toHaveBeenCalled();
+    } finally {
+      consoleError.mockRestore();
+    }
+  });
+
 
   test('keeps one JSON text projection for legacy clients', () => {
     const result = normalizeToolResult({
@@ -293,14 +306,22 @@ describe('MCP v2 tool runtime', () => {
     const serialized = JSON.stringify(catalog);
     const inspectorCatalog = getReadOnlyTools().map(publicToolDefinition);
 
-    expect(catalog).toHaveLength(53); // dallen fork: +pin_place, read_datastore, list_datastore_keys
+    expect(catalog).toHaveLength(54); // dallen fork: upstream 51 + pin_place, read_datastore, list_datastore_keys
     // 51,000 admits operation_id on every recoverable Studio write and
-    // expected_revision(s) on script writes (about 1,600 characters).
-    expect(serialized.length).toBeLessThanOrEqual(53_000); // dallen fork: +2,000 for pin_place and the DataStore reads
-    expect(catalog.filter((tool) => tool.outputSchema)).toHaveLength(52); // dallen fork tools
+    // expected_revision(s) on script writes (about 1,600 characters);
+    // 52,300 adds capture_video (about 1,200 characters);
+    // 52,900 adds wait_until with bounded timeout_s and poll_ms on the runtime
+    // eval tools (about 660 characters); 53,000 adds pending tool calls and the
+    // response-budget cap to get_request_status (about 80 characters);
+    // 53,257 adds playtest ready_timeout_s and notes that start's timeout
+    // aliases it (257 characters); 53,552 adds capture_screenshot frames,
+    // interval_ms and grid (295 characters).
+    expect(serialized.length).toBeLessThanOrEqual(55_552); // dallen fork: upstream 53,552 + 2,000 for our tools
+    expect(catalog.filter((tool) => tool.outputSchema)).toHaveLength(53); // dallen fork: upstream 50 + 3
     expect(catalog.every((tool) => tool.description.length <= 120)).toBe(true);
-    expect(inspectorCatalog).toHaveLength(28);
-    expect(JSON.stringify(inspectorCatalog).length).toBeLessThanOrEqual(23_000); // dallen fork: upstream 21,000 + 2,000 for our tools
+    expect(inspectorCatalog).toHaveLength(29); // dallen fork: upstream 26 + 3
+    // 22,300 admits the sequence options on the read-only capture_screenshot.
+    expect(JSON.stringify(inspectorCatalog).length).toBeLessThanOrEqual(24_300); // dallen fork: upstream 22,300 + 2,000 for our tools
     expect(byName.get('selection')?.outputSchema).toEqual({
       type: 'object',
       additionalProperties: true,
@@ -500,6 +521,39 @@ describe('MCP v2 tool runtime', () => {
 
       const result = await client.callTool({ name: 'get_place_info', arguments: {} });
       expect(result.structuredContent).toEqual({ placeId: 123 });
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  test.each([
+    ['returned', async () => ({
+      content: [{ type: 'text', text: JSON.stringify({ error: 'Studio window appears minimized' }) }],
+    })],
+    ['thrown', async () => {
+      throw new Error('Studio window appears minimized');
+    }],
+  ])('keeps the error text on a %s failure for modern clients', async (_kind, invoke) => {
+    const definition = TOOL_DEFINITIONS.find((tool) => tool.name === 'get_place_info')!;
+    const server = createToolServer({
+      config: { name: 'test-server', version: '3.0.0', tools: [definition] },
+      getTools: () => ({} as RobloxStudioTools),
+      era: 'modern',
+      invoke,
+    });
+    const client = new Client({ name: 'test-client', version: '1.0.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await server.connect(serverTransport);
+    await client.connect(clientTransport);
+
+    try {
+      const result = await client.callTool({ name: 'get_place_info', arguments: {} });
+      expect(result.isError).toBe(true);
+      expect(result.content).toEqual([
+        { type: 'text', text: JSON.stringify(result.structuredContent) },
+      ]);
+      expect(JSON.stringify(result.content)).toContain('Studio window appears minimized');
     } finally {
       await client.close();
       await server.close();

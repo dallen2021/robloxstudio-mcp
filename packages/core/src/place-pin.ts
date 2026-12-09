@@ -249,18 +249,36 @@ export class PlacePinGuard {
 
   /** Filters a get_connected_instances result to the pinned places and their groups. */
   filterConnectedInstances(bridge: BridgeService): Record<string, unknown> {
+    const formatRejection = (rejection: ReturnType<BridgeService['getVersionRejections']>[number]) => ({
+      instanceId: rejection.instanceId,
+      role: rejection.role,
+      placeName: rejection.placeName,
+      pluginVersion: rejection.pluginVersion,
+      pluginVariant: rejection.pluginVariant,
+      serverVersion: rejection.serverVersion,
+      rejectedAt: new Date(rejection.rejectedAt).toISOString(),
+      hint: rejection.hint,
+    });
     if (this.state.kind === 'open') {
+      const rejectedInstances = bridge.getVersionRejections().map(formatRejection);
       return {
         instances: bridge.getConnectedInstances(),
         multiplayerGroups: bridge.getConnectedMultiplayerGroups(),
+        ...(rejectedInstances.length > 0 ? { rejectedInstances } : {}),
       };
     }
     const scope = this.state.kind === 'pinned'
       ? this.allowedScope(bridge)
       : { instanceIds: new Set<string>(), groupIds: new Set<string>() };
+    const rejectedInstances = this.state.kind === 'pinned'
+      ? bridge.getVersionRejections()
+          .filter((rejection) => this.acceptsPlace(rejection.placeName, undefined))
+          .map(formatRejection)
+      : [];
     return {
       instances: bridge.getConnectedInstances().filter((instance) => scope.instanceIds.has(instance.id)),
       multiplayerGroups: bridge.getConnectedMultiplayerGroups().filter((group) => scope.groupIds.has(group.id)),
+      ...(rejectedInstances.length > 0 ? { rejectedInstances } : {}),
       pin: this.describe(),
     };
   }

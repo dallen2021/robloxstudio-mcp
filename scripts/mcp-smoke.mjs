@@ -24,6 +24,7 @@ const child = spawn(process.execPath, [entry], {
     ROBLOX_STUDIO_AUTH_TOKEN: randomBytes(24).toString('hex'),
     ROBLOX_STUDIO_REQUIRE_PIN: '1',
     ROBLOX_STUDIO_PLACE: '',
+    ROBLOX_STUDIO_BROKER_IDLE_EXIT_MS: '0',
   },
 });
 let stderr = '';

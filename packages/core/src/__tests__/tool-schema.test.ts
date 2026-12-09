@@ -53,7 +53,7 @@ describe('Tool schema compatibility', () => {
 
     const multiplayerProps = (TOOL_DEFINITIONS.find(tool => tool.name === 'multiplayer_playtest')!.inputSchema as { properties?: Record<string, any>; required?: string[] }).properties ?? {};
     expect((multiplayerProps.action as { enum?: string[] }).enum).toEqual(['start', 'status', 'add_players', 'leave_client', 'end']);
-    expect(Object.keys(multiplayerProps).sort()).toEqual(['action', 'instance_id', 'numPlayers', 'target', 'testArgs', 'timeout', 'value']);
+    expect(Object.keys(multiplayerProps).sort()).toEqual(['action', 'instance_id', 'numPlayers', 'ready_timeout_s', 'target', 'testArgs', 'timeout', 'value']);
     expect((TOOL_DEFINITIONS.find(tool => tool.name === 'multiplayer_playtest')!.inputSchema as { required?: string[] }).required).toEqual(['action']);
 
     for (const name of [
@@ -307,6 +307,7 @@ describe('Tool schema compatibility', () => {
       generate_model: 'generateModel',
       preview_asset: 'previewAsset',
       capture_screenshot: 'captureScreenshot',
+      capture_video: 'captureVideo',
       simulate_mouse_input: 'simulateMouseInput',
       simulate_keyboard_input: 'simulateKeyboardInput',
       get_memory_breakdown: 'getMemoryBreakdown',
