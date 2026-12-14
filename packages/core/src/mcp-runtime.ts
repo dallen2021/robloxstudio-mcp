@@ -80,6 +80,8 @@ const COMMON_TOOLS = new Set([
   'insert_script_lines', 'delete_script_lines', 'set_properties', 'selection',
   'execute_luau', 'solo_playtest', 'eval_server_runtime', 'eval_client_runtime',
   'get_runtime_logs', 'capture_screenshot', 'get_roblox_docs',
+  // dallen fork: agents must call this before any other Studio tool.
+  'pin_place',
 ]);
 
 // These remain in the inspector catalog because they do not mutate the

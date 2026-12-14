@@ -131,7 +131,7 @@ test('keeps the common loop resident, registers a real specialized tool only onc
     const initial = (await a.client.listTools()).tools;
     const names = initial.map(t => t.name);
     expect(names).toEqual(expect.arrayContaining([
-      'load_tool', 'search_objects', 'get_project_structure', 'grep_scripts', 'get_script_source',
+      'load_tool', 'pin_place', 'search_objects', 'get_project_structure', 'grep_scripts', 'get_script_source',
       'edit_script_lines', 'solo_playtest', 'execute_luau', 'eval_server_runtime', 'eval_client_runtime',
     ]));
     expect(JSON.stringify(initial).length).toBeLessThan(26_000);
