@@ -1,6 +1,6 @@
 # dallen fork notes
 
-This is Daniel's fork of [Chrrxs/robloxstudio-mcp](https://github.com/Chrrxs/robloxstudio-mcp) (MIT), branched from upstream `main` at v3.2.1 (`90e49b9`) and last synced with `upstream/main` at v3.7.0 (2026-12-14). Work lives on the `daniel/main` branch of [dallen2021/robloxstudio-mcp](https://github.com/dallen2021/robloxstudio-mcp/tree/daniel/main). Fork versions carry a suffix: **`3.7.0-dallen.1`**. The server and the Studio plugin must be the same build (the plugin's `/ready` handshake rejects a version mismatch), so both are built from this checkout and nothing is ever fetched from npm or GitHub releases.
+This is Daniel's fork of [Chrrxs/robloxstudio-mcp](https://github.com/Chrrxs/robloxstudio-mcp) (MIT), branched from upstream `main` at v3.2.1 (`90e49b9`) and last synced with `upstream/main` at v3.7.0 (2026-12-14). Work lives on the `daniel/main` branch of [dallen2021/robloxstudio-mcp](https://github.com/dallen2021/robloxstudio-mcp/tree/daniel/main). Fork versions carry a suffix: **`3.7.0-dallen.2`**. The server and the Studio plugin must be the same build (the plugin's `/ready` handshake rejects a version mismatch), so both are built from this checkout and nothing is ever fetched from npm or GitHub releases.
 
 Why the fork exists: several AI agents (Claude Code, Codex) share one Mac and one Studio install. Each agent runs its own stdio server; upstream lets any of them address any open place by `instance_id`. The evaluation that led here is `docs/handoffs/robloxstudio-mcp-evaluation-2026-10-18.md` in the RobloxDev workspace.
 
@@ -52,7 +52,7 @@ cd /Users/daniel/Desktop/RobloxDev/robloxstudio-mcp-fork
 npm ci --ignore-scripts                      # root workspaces
 npm --prefix studio-plugin ci --ignore-scripts
 npm run build                                # server: packages/*/dist
-npm run build:plugin:artifact                # plugin: studio-plugin/MCPPlugin.rbxmx (3.7.0-dallen.1), no install
+npm run build:plugin:artifact                # plugin: studio-plugin/MCPPlugin.rbxmx (3.7.0-dallen.2), no install
 npm test -w packages/core                    # unit tests
 mkdir -p ~/Documents/Roblox/plugin-backups && cp -Rp ~/Documents/Roblox/Plugins ~/Documents/Roblox/plugin-backups/Plugins-$(date -u +%Y%m%dT%H%M%SZ)   # back up first
 node packages/robloxstudio-mcp/dist/index.js --install-bundled-plugin   # -> ~/Documents/Roblox/Plugins/MCPPlugin.rbxmx
