@@ -280,6 +280,37 @@ describe('LuauGuard rewriter and LuauExec runaway guard', () => {
     expect(result.error).toContain('user_code:1: Expected expression');
   });
 
+  test('LuauExec abort result makes timeout_s and no-rollback warning visible in both error and message', async () => {
+    const execWithAbort = await loadPluginModule<LuauExecModule>('studio-plugin/src/modules/LuauExec.ts', {
+      string: luauStringWithCallbackGsub,
+      game: {
+        GetService: (name: string) => (name === 'HttpService'
+          ? { JSONEncode: (v: unknown) => JSON.stringify(v) }
+          : { GetLogHistory: () => [] }),
+      },
+      tonumber: (v: string) => {
+        const n = Number(v);
+        return Number.isNaN(n) ? undefined : n;
+      },
+      loadstring: () => [
+        () => ({
+          ok: false,
+          value: 'Execution aborted by runaway guard: exceeded 20.00s running time limit. Pass timeout_s (up to 300) to execute_luau for a legitimately long job. Edits made before the stop are not rolled back.',
+          output: ['partial edit applied'],
+          abortedByGuard: true,
+        }),
+        undefined,
+      ],
+    });
+
+    const result = execWithAbort.execute('while true do end');
+    expect(result.success).toBe(false);
+    expect(result.error).toContain('timeout_s (up to 300)');
+    expect(result.error).toContain('Edits made before the stop are not rolled back.');
+    expect(result.message).toContain('edits made before the stop are not rolled back');
+    expect(result.output).toEqual(['partial edit applied']);
+  });
+
   test('execute_luau forwards optional timeout_s and raises bridge timeout when needed', async () => {
     const bridge = new BridgeService();
     bridge.registerPeer({
@@ -384,6 +415,8 @@ describe('LuauGuard rewriter and LuauExec runaway guard', () => {
         const res = runWrappedInLune(luneBin!, wrapped);
         expect(res.ok).toBe(false);
         expect(String(res.value)).toMatch(/Execution aborted by runaway guard/);
+        expect(String(res.value)).toContain('timeout_s (up to 300)');
+        expect(String(res.value)).toContain('Edits made before the stop are not rolled back.');
         expect(res.elapsedMs).toBeLessThan(2_500);
       }
     });
@@ -430,6 +463,8 @@ describe('LuauGuard rewriter and LuauExec runaway guard', () => {
         const res = runWrappedInLune(luneBin!, wrapped);
         expect(res.ok).toBe(false);
         expect(String(res.value)).toContain('non-yieldable running time limit');
+        expect(String(res.value)).toContain('timeout_s (up to 300)');
+        expect(String(res.value)).toContain('Edits made before the stop are not rolled back.');
         expect(String(res.value)).not.toContain('attempt to yield');
         expect(res.elapsedMs).toBeLessThan(1_500);
       }
@@ -585,6 +620,168 @@ print(serde.encode("json", res))
       }));
       expect(res.ok).toBe(false);
       expect(String(res.value)).toMatch(/Execution aborted by runaway guard/);
+    });
+
+    luneTest('post-return callbacks have no cumulative budget: repeated small callbacks survive well past maxRunSeconds', () => {
+      // Root chunk returns a Heartbeat-style callback and spawns a background
+      // yielding loop; both run well past the 0.06s cumulative root budget.
+      const code = [
+        'local spawnTicks = 0',
+        'local spawnDone = false',
+        'task.spawn(function()',
+        '  for i = 1, 18 do',
+        '    local t0 = os.clock()',
+        '    local x = 0',
+        '    while os.clock() - t0 < 0.008 do x += 1 end',
+        '    spawnTicks += 1',
+        '    task.wait(0.005)',
+        '  end',
+        '  spawnDone = true',
+        'end)',
+        'local cbTicks = 0',
+        'local function onHeartbeat()',
+        '  local t0 = os.clock()',
+        '  local x = 0',
+        '  while os.clock() - t0 < 0.008 do x += 1 end',
+        '  cbTicks += 1',
+        '  return cbTicks',
+        'end',
+        'return { onHeartbeat = onHeartbeat, status = function() return spawnTicks, spawnDone, cbTicks end }',
+      ].join('\n');
+      const inst = guard.instrumentLuau(code);
+      expect(inst.ok).toBe(true);
+      if (!inst.ok) return;
+      const wrapped = execMod.buildWrapper(inst.code, undefined, {
+        maxRunSeconds: 0.06,
+        sliceSeconds: 0.03,
+        maxUnyieldableSeconds: 0.06,
+      });
+
+      const driver = `
+local task = require("@lune/task")
+local serde = require("@lune/serde")
+local luau = require("@lune/luau")
+local env = setmetatable({
+  task = task,
+  game = { GetService = function() return { GetLogHistory = function() return {} end } end },
+  Enum = { MessageType = { MessageError = 3 } },
+  typeof = type,
+  print = function() end,
+  warn = function() end,
+  require = require,
+}, { __index = _G })
+local fn = luau.load(${JSON.stringify(wrapped)}, { debugName = 'Workspace.__MCPExecLuauPayload', environment = env })
+local res = fn()
+assert(res.ok == true, "root chunk should succeed")
+local api = res.value
+-- Call onHeartbeat 20 times after return (~0.16s cumulative CPU > 0.06s budget).
+for i = 1, 20 do
+  local ok, val = pcall(api.onHeartbeat)
+  assert(ok, "heartbeat #" .. tostring(i) .. " failed: " .. tostring(val))
+  task.wait(0.005)
+end
+-- Wait for the spawned loop (~0.144s cumulative CPU > 0.06s budget) to finish.
+local deadline = os.clock() + 3
+while os.clock() < deadline do
+  local _, done = api.status()
+  if done then break end
+  task.wait(0.01)
+end
+local spawnTicks, spawnDone, cbTicks = api.status()
+print(serde.encode("json", { spawnTicks = spawnTicks, spawnDone = spawnDone, cbTicks = cbTicks }))
+`;
+      const out = execFileSync(luneBin!, ['run', '-'], { input: driver, encoding: 'utf8', timeout: 10_000 });
+      const parsed = JSON.parse(out.trim().split('\n').pop() ?? '{}') as {
+        spawnTicks: number;
+        spawnDone: boolean;
+        cbTicks: number;
+      };
+      expect(parsed).toEqual({ spawnTicks: 18, spawnDone: true, cbTicks: 20 });
+    });
+
+    luneTest('post-return endless loop in a callback is stopped (even with pcall) without poisoning later callbacks', () => {
+      const code = [
+        'local function endless()',
+        '  while true do end',
+        'end',
+        'local function endlessWithPcall()',
+        '  while true do',
+        '    pcall(function() while true do end end)',
+        '  end',
+        'end',
+        'local function healthy(x)',
+        '  local s = 0',
+        '  for i = 1, x do s += i end',
+        '  return s',
+        'end',
+        'return { endless = endless, endlessWithPcall = endlessWithPcall, healthy = healthy }',
+      ].join('\n');
+      const inst = guard.instrumentLuau(code);
+      expect(inst.ok).toBe(true);
+      if (!inst.ok) return;
+      const wrapped = execMod.buildWrapper(inst.code, undefined, {
+        maxRunSeconds: 0.1,
+        sliceSeconds: 0.04,
+        maxUnyieldableSeconds: 0.08,
+      });
+
+      const driver = `
+local task = require("@lune/task")
+local serde = require("@lune/serde")
+local luau = require("@lune/luau")
+local env = setmetatable({
+  task = task,
+  game = { GetService = function() return { GetLogHistory = function() return {} end } end },
+  Enum = { MessageType = { MessageError = 3 } },
+  typeof = type,
+  print = function() end,
+  warn = function() end,
+  require = require,
+}, { __index = _G })
+local fn = luau.load(${JSON.stringify(wrapped)}, { debugName = 'Workspace.__MCPExecLuauPayload', environment = env })
+local res = fn()
+assert(res.ok == true)
+local api = res.value
+
+-- Helper: run callback on its own coroutine like Roblox's signal/task scheduler does.
+local function runScheduled(cb, ...)
+  local co = coroutine.create(cb)
+  return coroutine.resume(co, ...)
+end
+
+-- 1. Endless callback after return trips continuous limit.
+local ok1, err1 = runScheduled(api.endless)
+-- 2. Same-frame next callback (before task.wait/canary) still runs cleanly!
+local ok2, val2 = runScheduled(api.healthy, 5)
+-- 3. Endless callback wrapped in pcall cannot swallow the stop within that resumption.
+local ok3, err3 = runScheduled(api.endlessWithPcall)
+-- 4. Next-frame callback after task.wait() also runs cleanly!
+task.wait(0.01)
+local ok4, val4 = runScheduled(api.healthy, 10)
+
+print(serde.encode("json", {
+  ok1 = ok1, err1 = tostring(err1),
+  ok2 = ok2, val2 = val2,
+  ok3 = ok3, err3 = tostring(err3),
+  ok4 = ok4, val4 = val4,
+}))
+`;
+      const out = execFileSync(luneBin!, ['run', '-'], { input: driver, encoding: 'utf8', timeout: 10_000 });
+      const parsed = JSON.parse(out.trim().split('\n').pop() ?? '{}') as {
+        ok1: boolean; err1: string;
+        ok2: boolean; val2: number;
+        ok3: boolean; err3: string;
+        ok4: boolean; val4: number;
+      };
+      expect(parsed.ok1).toBe(false);
+      expect(parsed.err1).toContain('continuous non-yielding time limit');
+      expect(parsed.err1).toContain('Edits made before the stop are not rolled back.');
+      expect(parsed.ok2).toBe(true);
+      expect(parsed.val2).toBe(15);
+      expect(parsed.ok3).toBe(false);
+      expect(parsed.err3).toContain('continuous non-yielding time limit');
+      expect(parsed.ok4).toBe(true);
+      expect(parsed.val4).toBe(55);
     });
   });
 });

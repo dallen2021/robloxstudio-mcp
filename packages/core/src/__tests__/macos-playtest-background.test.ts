@@ -135,7 +135,40 @@ describe('macOS multiplayer playtest background hiding', () => {
     expect(state.hiddenPids.sort((a, b) => a - b)).toEqual([1001, 1002, 1003]);
   });
 
-  test('state machine ignores another agent Studio and does not restore focus if user activates edit Studio', () => {
+  test('state machine restores focus when editPid rises during start, re-hiding editPid only if it was hidden, while user switching apps still wins', () => {
+    // 1. Edit Studio was hidden at start: rising to front must re-hide editPid AND restore Chrome (100).
+    const hiddenEdit = new MacosBackgroundGuardState(1000, 100, [], { editWasHidden: true });
+    expect(hiddenEdit.onAppActivated(1000, 1000)).toEqual({
+      hidePid: 1000,
+      restoreFocusPid: 100,
+    });
+    expect(hiddenEdit.userSwitchedApp).toBe(false);
+    expect(hiddenEdit.focusRestored).toBe(1);
+    expect(hiddenEdit.onAppUnhidden(1000)).toEqual({ hidePid: 1000 });
+
+    // User clicks a different app (555): user wins, focus is never restored back to 100,
+    // though a hidden editPid is still not left visible if it unhides later.
+    expect(hiddenEdit.onAppActivated(555, 1500)).toEqual({});
+    expect(hiddenEdit.userSwitchedApp).toBe(true);
+    expect(hiddenEdit.onAppActivated(1000, 2000)).toEqual({
+      hidePid: 1000,
+      restoreFocusPid: undefined,
+    });
+    expect(hiddenEdit.focusRestored).toBe(1);
+
+    // 2. Edit Studio was visible behind Chrome (not hidden, not frontmost): rising restores Chrome
+    // without hiding editPid and without flagging a user app switch.
+    const behindEdit = new MacosBackgroundGuardState(1000, 100, [], { editWasHidden: false });
+    expect(behindEdit.onAppActivated(1000, 1000)).toEqual({
+      hidePid: undefined,
+      restoreFocusPid: 100,
+    });
+    expect(behindEdit.userSwitchedApp).toBe(false);
+    expect(behindEdit.focusRestored).toBe(1);
+    expect(behindEdit.onAppUnhidden(1000)).toEqual({});
+  });
+
+  test('state machine ignores another agent Studio and does not hide it', () => {
     const state = new MacosBackgroundGuardState(1000, 100);
     const processes: MacosProcessEntry[] = [
       { pid: 1000, ppid: 1, command: STUDIO_BIN },
@@ -271,7 +304,7 @@ describe('macOS multiplayer playtest background hiding', () => {
     });
   });
 
-  test('starts watcher before multiplayer_playtest start and stops it cleanly with summary', async () => {
+  test('keeps watcher alive for post-ready grace period without delaying reply and stops it immediately when end is called', async () => {
     const events: string[] = [];
     const bridge = new BridgeService();
     bridge.registerPeer({
@@ -285,6 +318,7 @@ describe('macOS multiplayer playtest background hiding', () => {
     const tools = new RobloxStudioTools(bridge);
     const internals = tools as unknown as {
       macosBackgroundAdapter?: MacosBackgroundAdapter;
+      macosBackgroundGraceMs: number;
       instanceManager: {
         listPlaytestProcesses: () => Promise<{ status: 'unavailable'; reason: string }>;
         getManagedProcessId: () => Promise<number | undefined>;
@@ -292,7 +326,9 @@ describe('macOS multiplayer playtest background hiding', () => {
       _waitForMultiplayerStart: () => Promise<{ ok: boolean; roles: string[]; timedOut: boolean }>;
       _waitForRuntimeEval: () => Promise<{ ready: boolean; targets: Record<string, string>; notReady: []; disconnected: [] }>;
       _buildMultiplayerState: () => Promise<{ playerCount: number; peers: unknown[] }>;
+      _multiplayerEditSession: () => Promise<{ phase?: string }>;
     };
+    internals.macosBackgroundGraceMs = 4_000;
     internals.instanceManager.listPlaytestProcesses = async () => ({ status: 'unavailable', reason: 'test' });
     internals.instanceManager.getManagedProcessId = async () => undefined;
     internals._waitForMultiplayerStart = async () => {
@@ -306,6 +342,7 @@ describe('macOS multiplayer playtest background hiding', () => {
       disconnected: [],
     });
     internals._buildMultiplayerState = async () => ({ playerCount: 2, peers: [] });
+    internals._multiplayerEditSession = async () => ({ phase: 'completed' });
     internals.macosBackgroundAdapter = {
       platform: 'darwin',
       async listProcesses() {
@@ -319,7 +356,7 @@ describe('macOS multiplayer playtest background hiding', () => {
         };
       },
       async startWatcher(opts) {
-        events.push(`watcher_start:${opts.editPid}:${opts.savedFrontmostPid}`);
+        events.push(`watcher_start:${opts.editPid}:${opts.editWasHidden}:${opts.savedFrontmostPid}`);
         return {
           async stop() {
             events.push('watcher_stop');
@@ -329,6 +366,7 @@ describe('macOS multiplayer playtest background hiding', () => {
       },
     };
 
+    const t0 = Date.now();
     const pending = tools.multiplayerPlaytest('start', 2, undefined, undefined, undefined, 5, 'instance:bg2');
     let claimed = false;
     for (let i = 0; i < 100; i++) {
@@ -344,21 +382,106 @@ describe('macOS multiplayer playtest background hiding', () => {
     expect(claimed).toBe(true);
 
     const result = JSON.parse((await pending).content[0].text);
+    // Reply returns immediately without waiting out the 4s grace period.
+    expect(Date.now() - t0).toBeLessThan(1_000);
     expect(events).toEqual([
-      'watcher_start:2000:500',
+      'watcher_start:2000:true:500',
       'studio_req:/api/multiplayer-test-start',
       'wait_start',
-      'watcher_stop',
     ]);
     expect(result).toMatchObject({
       success: true,
       action: 'start',
       backgroundHiding: {
         applied: true,
-        hiddenProcesses: 3,
-        focusRestored: 2,
-        userSwitchedApp: false,
+        watchingGraceMs: 4_000,
       },
     });
+
+    // Calling end within the grace period immediately stops and cleans up the watcher.
+    await tools.multiplayerPlaytest('end', undefined, undefined, undefined, undefined, 5, 'instance:bg2');
+    expect(events).toEqual([
+      'watcher_start:2000:true:500',
+      'studio_req:/api/multiplayer-test-start',
+      'wait_start',
+      'watcher_stop',
+    ]);
+  });
+
+  test('post-ready grace timer automatically stops watcher and dispose cleans up active grace watchers', async () => {
+    const stops: string[] = [];
+    const makeTools = (instanceId: string, graceMs: number) => {
+      const bridge = new BridgeService();
+      bridge.registerPeer({
+        peerId: `edit-${instanceId}`,
+        transportPeerId: `edit-${instanceId}`,
+        instanceId,
+        role: 'edit',
+        placeName: 'PlaceC.rbxl',
+        dataModelName: 'PlaceC.rbxl',
+      });
+      const tools = new RobloxStudioTools(bridge);
+      const internals = tools as unknown as {
+        macosBackgroundAdapter?: MacosBackgroundAdapter;
+        macosBackgroundGraceMs: number;
+        instanceManager: {
+          listPlaytestProcesses: () => Promise<{ status: 'unavailable'; reason: string }>;
+          getManagedProcessId: () => Promise<number | undefined>;
+        };
+        _waitForMultiplayerStart: () => Promise<{ ok: boolean; roles: string[]; timedOut: boolean }>;
+        _waitForRuntimeEval: () => Promise<{ ready: boolean; targets: Record<string, string>; notReady: []; disconnected: [] }>;
+        _buildMultiplayerState: () => Promise<{ playerCount: number; peers: unknown[] }>;
+      };
+      internals.macosBackgroundGraceMs = graceMs;
+      internals.instanceManager.listPlaytestProcesses = async () => ({ status: 'unavailable', reason: 'test' });
+      internals.instanceManager.getManagedProcessId = async () => undefined;
+      internals._waitForMultiplayerStart = async () => ({ ok: true, roles: ['edit', 'server', 'client-1'], timedOut: false });
+      internals._waitForRuntimeEval = async () => ({ ready: true, targets: { server: 's', 'client-1': 'c1' }, notReady: [], disconnected: [] });
+      internals._buildMultiplayerState = async () => ({ playerCount: 1, peers: [] });
+      internals.macosBackgroundAdapter = {
+        platform: 'darwin',
+        async listProcesses() {
+          return [{ pid: 3000, ppid: 1, command: `${STUDIO_BIN} --task EditFile --localPlaceFile /tmp/PlaceC.rbxl` }];
+        },
+        async preflight() {
+          return { axTrusted: true, frontPid: 500, apps: { '3000': { isHidden: false, isActive: false, windows: [] } } };
+        },
+        async startWatcher() {
+          return {
+            async stop() {
+              stops.push(instanceId);
+              return { hiddenPids: [3001], focusRestored: 1, userSwitchedApp: false };
+            },
+          };
+        },
+      };
+      return { bridge, tools };
+    };
+
+    // 1. Short grace timer fires automatically without calling end.
+    const a = makeTools('instance:grace-timer', 40);
+    const pendingA = a.tools.multiplayerPlaytest('start', 1, undefined, undefined, undefined, 5, 'instance:grace-timer');
+    for (let i = 0; i < 100; i++) {
+      const req = a.bridge.claimNextRequestForTransport('edit-instance:grace-timer', 't1');
+      if (req) { a.bridge.resolveRequest(req.requestId, { success: true, testId: 'g-a' }); break; }
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    await pendingA;
+    expect(stops).toEqual([]);
+    await new Promise((r) => setTimeout(r, 120));
+    expect(stops).toEqual(['instance:grace-timer']);
+
+    // 2. dispose() immediately stops a long-grace watcher.
+    const b = makeTools('instance:grace-dispose', 10_000);
+    const pendingB = b.tools.multiplayerPlaytest('start', 1, undefined, undefined, undefined, 5, 'instance:grace-dispose');
+    for (let i = 0; i < 100; i++) {
+      const req = b.bridge.claimNextRequestForTransport('edit-instance:grace-dispose', 't2');
+      if (req) { b.bridge.resolveRequest(req.requestId, { success: true, testId: 'g-b' }); break; }
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    await pendingB;
+    expect(stops).toEqual(['instance:grace-timer']);
+    await b.tools.dispose();
+    expect(stops).toEqual(['instance:grace-timer', 'instance:grace-dispose']);
   });
 });

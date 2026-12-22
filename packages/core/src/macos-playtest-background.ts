@@ -46,6 +46,8 @@ export interface MacosWatcherSummary {
   error?: string;
 }
 
+export const DEFAULT_POST_READY_GRACE_MS = 4_000;
+
 export interface MacosBackgroundGuardReport {
   status: 'not_darwin' | 'disabled' | 'not_needed' | 'skipped' | 'accessibility_missing' | 'active' | 'error';
   reason?: string;
@@ -55,10 +57,13 @@ export interface MacosBackgroundGuardReport {
   hiddenPids?: number[];
   focusRestored?: number;
   userSwitchedApp?: boolean;
+  graceMs?: number;
 }
 
 export interface MacosBackgroundGuardHandle {
+  readonly isActive: boolean;
   stop(): Promise<MacosBackgroundGuardReport>;
+  keepForGrace(graceMs: number, onStopped?: () => void): MacosBackgroundGuardReport;
 }
 
 export interface MacosBackgroundAdapter {
@@ -67,6 +72,7 @@ export interface MacosBackgroundAdapter {
   preflight(candidatePids: number[], queryWindows: boolean): Promise<MacosPreflightSnapshot>;
   startWatcher(options: {
     editPid: number;
+    editWasHidden: boolean;
     savedFrontmostPid: number | null;
     preexistingDescendants: number[];
     maxDurationMs: number;
@@ -229,6 +235,7 @@ export function findMacosEditStudioPid(
  */
 export class MacosBackgroundGuardState {
   readonly editPid: number;
+  readonly editWasHidden: boolean;
   readonly savedFrontmostPid: number | null;
   private readonly preexisting: Set<number>;
   private readonly testPids = new Set<number>();
@@ -237,8 +244,14 @@ export class MacosBackgroundGuardState {
   private restoredCount = 0;
   private restoringFocusUntil = 0;
 
-  constructor(editPid: number, savedFrontmostPid: number | null, preexistingDescendants: number[] = []) {
+  constructor(
+    editPid: number,
+    savedFrontmostPid: number | null,
+    preexistingDescendants: number[] = [],
+    options: { editWasHidden?: boolean } = {},
+  ) {
     this.editPid = editPid;
+    this.editWasHidden = Boolean(options.editWasHidden);
     this.savedFrontmostPid = savedFrontmostPid !== editPid ? savedFrontmostPid : null;
     this.preexisting = new Set(preexistingDescendants);
   }
@@ -288,9 +301,14 @@ export class MacosBackgroundGuardState {
 
   /** Called when macOS reports an app unhidden (`NSWorkspaceDidUnhideApplicationNotification`). */
   onAppUnhidden(pid: number): { hidePid?: number } {
-    if (!this.testPids.has(pid)) return {};
-    this.hidden.add(pid);
-    return { hidePid: pid };
+    if (this.testPids.has(pid)) {
+      this.hidden.add(pid);
+      return { hidePid: pid };
+    }
+    if (pid === this.editPid && this.editWasHidden) {
+      return { hidePid: pid };
+    }
+    return {};
   }
 
   private handleFrontmost(frontPid: number | null, nowMs: number): {
@@ -307,13 +325,25 @@ export class MacosBackgroundGuardState {
       }
       return { hidePid: frontPid };
     }
+    // Playtest start can raise the edit Studio itself while it was not frontmost
+    // at start. Restore focus like a test process (and re-hide it if it was
+    // hidden before) without treating it as a user app switch.
+    if (frontPid === this.editPid) {
+      const hidePid = this.editWasHidden ? this.editPid : undefined;
+      if (!this.userSwitched && this.savedFrontmostPid !== null && this.savedFrontmostPid !== frontPid) {
+        this.restoredCount++;
+        this.restoringFocusUntil = nowMs + 150;
+        return { hidePid, restoreFocusPid: this.savedFrontmostPid };
+      }
+      return { hidePid };
+    }
     if (
       this.savedFrontmostPid !== null &&
       frontPid !== this.savedFrontmostPid &&
       nowMs > this.restoringFocusUntil
     ) {
-      // Another app (not our saved frontmost app and not a test Studio we started)
-      // became frontmost: the user switched apps themselves.
+      // Another app (not our saved frontmost app, not editPid, and not a test
+      // Studio we started) became frontmost: the user switched apps themselves.
       this.userSwitched = true;
     }
     return {};
@@ -392,6 +422,7 @@ function getEnv(name) {
 }
 
 const editPid = Number(getEnv("MCP_BG_EDIT_PID"));
+const editWasHidden = getEnv("MCP_BG_EDIT_WAS_HIDDEN") === "1";
 const rawSavedFront = Number(getEnv("MCP_BG_SAVED_FRONT_PID"));
 const savedFrontmostPid = Number.isFinite(rawSavedFront) && rawSavedFront > 0 && rawSavedFront !== editPid ? rawSavedFront : null;
 const parentPid = Number(getEnv("MCP_BG_PARENT_PID"));
@@ -481,7 +512,7 @@ function findDescendants(byPid, list) {
   return found;
 }
 
-function hidePid(pid) {
+function hidePid(pid, trackTest) {
   const app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(pid);
   if (isObjcNil(app) || app.isTerminated) return;
   if (!app.isHidden) {
@@ -494,7 +525,7 @@ function hidePid(pid) {
       } catch (e) {}
     }
   }
-  if (app.isHidden) {
+  if (trackTest && app.isHidden) {
     hiddenPids.add(pid);
   }
 }
@@ -525,8 +556,15 @@ function restoreFocus(expectedTestPid) {
 function checkFrontmost(frontPid) {
   if (!frontPid || frontPid <= 0) return;
   if (testPids.has(frontPid)) {
-    hidePid(frontPid);
+    hidePid(frontPid, true);
     restoreFocus(frontPid);
+    return;
+  }
+  if (frontPid === editPid) {
+    if (editWasHidden) {
+      hidePid(editPid, false);
+    }
+    restoreFocus(editPid);
     return;
   }
   if (savedFrontmostPid !== null && frontPid !== savedFrontmostPid && Date.now() > restoringFocusUntil) {
@@ -547,7 +585,10 @@ function refreshAndEnforce() {
     if (!testPids.has(pid)) {
       testPids.add(pid);
     }
-    hidePid(pid);
+    hidePid(pid, true);
+  }
+  if (editWasHidden) {
+    hidePid(editPid, false);
   }
   checkFrontmost(frontPid);
   return true;
@@ -562,7 +603,7 @@ ObjC.registerSubclass({
         const info = !isObjcNil(note) ? note.userInfo : null;
         const app = !isObjcNil(info) ? info.objectForKey($.NSWorkspaceApplicationKey) : null;
         const pid = !isObjcNil(app) ? Number(app.processIdentifier) : null;
-        if (pid && !testPids.has(pid) && pid !== savedFrontmostPid) {
+        if (pid && !testPids.has(pid) && pid !== savedFrontmostPid && pid !== editPid) {
           // Brand-new child may activate before the 50ms poll saw it; check parentage now.
           refreshAndEnforce();
         } else if (pid) {
@@ -577,7 +618,9 @@ ObjC.registerSubclass({
         const app = !isObjcNil(info) ? info.objectForKey($.NSWorkspaceApplicationKey) : null;
         const pid = !isObjcNil(app) ? Number(app.processIdentifier) : null;
         if (pid && testPids.has(pid)) {
-          hidePid(pid);
+          hidePid(pid, true);
+        } else if (pid && pid === editPid && editWasHidden) {
+          hidePid(editPid, false);
         }
       }
     },
@@ -652,13 +695,14 @@ function createDefaultMacosAdapter(): MacosBackgroundAdapter {
         apps: parsed.apps && typeof parsed.apps === 'object' ? parsed.apps : {},
       };
     },
-    async startWatcher({ editPid, savedFrontmostPid, preexistingDescendants, maxDurationMs }) {
+    async startWatcher({ editPid, editWasHidden, savedFrontmostPid, preexistingDescendants, maxDurationMs }) {
       const stopFile = path.join(os.tmpdir(), `rsmcp-bg-stop-${randomUUID()}`);
       const child: ChildProcess = spawn('/usr/bin/osascript', ['-l', 'JavaScript', '-e', MACOS_WATCHER_JXA], {
         stdio: ['ignore', 'pipe', 'pipe'],
         env: {
           ...process.env,
           MCP_BG_EDIT_PID: String(editPid),
+          MCP_BG_EDIT_WAS_HIDDEN: editWasHidden ? '1' : '0',
           MCP_BG_SAVED_FRONT_PID: savedFrontmostPid !== null ? String(savedFrontmostPid) : '',
           MCP_BG_PARENT_PID: String(process.pid),
           MCP_BG_STOP_FILE: stopFile,
@@ -739,7 +783,11 @@ export const ACCESSIBILITY_MISSING_MESSAGE =
 
 function noopHandle(report: MacosBackgroundGuardReport): MacosBackgroundGuardHandle {
   return {
+    isActive: false,
     async stop() {
+      return report;
+    },
+    keepForGrace() {
       return report;
     },
   };
@@ -750,6 +798,7 @@ export async function startMacosPlaytestBackgroundGuard(options: {
   managedPid?: number;
   getManagedPid?: () => Promise<number | undefined>;
   readyTimeoutMs: number;
+  postReadyGraceMs?: number;
   env?: NodeJS.ProcessEnv;
   adapter?: MacosBackgroundAdapter;
 }): Promise<MacosBackgroundGuardHandle> {
@@ -818,35 +867,71 @@ export async function startMacosPlaytestBackgroundGuard(options: {
 
     const savedFrontmostPid = preflight.frontPid !== editPid ? preflight.frontPid : null;
     const preexistingDescendants = findMacosDescendantStudioPids(editPid, processes);
+    const graceHeadroomMs = Math.max(0, options.postReadyGraceMs ?? DEFAULT_POST_READY_GRACE_MS);
     const watcher = await adapter.startWatcher({
       editPid,
+      editWasHidden: editState.isHidden,
       savedFrontmostPid,
       preexistingDescendants,
-      maxDurationMs: Math.max(15_000, options.readyTimeoutMs + 15_000),
+      maxDurationMs: Math.max(15_000, options.readyTimeoutMs + graceHeadroomMs + 15_000),
     });
 
-    let settled: MacosBackgroundGuardReport | undefined;
+    let stopPromise: Promise<MacosBackgroundGuardReport> | undefined;
+    let graceTimer: NodeJS.Timeout | undefined;
+    let settledCallback: (() => void) | undefined;
+
+    const doStop = (): Promise<MacosBackgroundGuardReport> => {
+      if (graceTimer !== undefined) {
+        clearTimeout(graceTimer);
+        graceTimer = undefined;
+      }
+      if (!stopPromise) {
+        stopPromise = watcher.stop().then((summary): MacosBackgroundGuardReport => {
+          const cb = settledCallback;
+          settledCallback = undefined;
+          cb?.();
+          return summary.error && summary.hiddenPids.length === 0
+            ? {
+              status: 'error',
+              reason: 'watcher_failed',
+              message: `Multiplayer test windows could not be hidden: ${summary.error}`,
+              editPid,
+              savedFrontmostPid,
+            }
+            : {
+              status: 'active',
+              editPid,
+              savedFrontmostPid,
+              hiddenPids: summary.hiddenPids,
+              focusRestored: summary.focusRestored,
+              userSwitchedApp: summary.userSwitchedApp,
+            };
+        });
+      }
+      return stopPromise;
+    };
+
     return {
-      async stop(): Promise<MacosBackgroundGuardReport> {
-        if (settled) return settled;
-        const summary = await watcher.stop();
-        settled = summary.error && summary.hiddenPids.length === 0
-          ? {
-            status: 'error',
-            reason: 'watcher_failed',
-            message: `Multiplayer test windows could not be hidden: ${summary.error}`,
-            editPid,
-            savedFrontmostPid,
-          }
-          : {
-            status: 'active',
-            editPid,
-            savedFrontmostPid,
-            hiddenPids: summary.hiddenPids,
-            focusRestored: summary.focusRestored,
-            userSwitchedApp: summary.userSwitchedApp,
-          };
-        return settled;
+      isActive: true,
+      stop: doStop,
+      keepForGrace(graceMs: number, onStopped?: () => void): MacosBackgroundGuardReport {
+        if (stopPromise) {
+          onStopped?.();
+          return { status: 'active', editPid, savedFrontmostPid, graceMs: 0 };
+        }
+        settledCallback = onStopped;
+        const boundedGraceMs = Math.max(0, graceMs);
+        graceTimer = setTimeout(() => {
+          graceTimer = undefined;
+          void doStop();
+        }, boundedGraceMs);
+        graceTimer.unref?.();
+        return {
+          status: 'active',
+          editPid,
+          savedFrontmostPid,
+          graceMs: boundedGraceMs,
+        };
       },
     };
   } catch (error) {

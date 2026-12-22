@@ -1,4 +1,5 @@
 import {
+  DEFAULT_POST_READY_GRACE_MS,
   startMacosPlaytestBackgroundGuard,
   type MacosBackgroundAdapter,
   type MacosBackgroundGuardHandle,
@@ -1571,6 +1572,8 @@ export class RobloxStudioTools {
   private cookieClient: RobloxCookieClient;
   private instanceManager: StudioInstanceManager;
   private macosBackgroundAdapter?: MacosBackgroundAdapter;
+  private macosBackgroundGraceMs = DEFAULT_POST_READY_GRACE_MS;
+  private readonly activeBackgroundGuards = new Map<string, MacosBackgroundGuardHandle>();
   private managedConnectionAssociations: Promise<void> = Promise.resolve();
   private unsubscribePeerRegistered: () => void;
   private hostWindowCapture: HostWindowCaptureFn = captureStudioWindow;
@@ -1629,6 +1632,7 @@ export class RobloxStudioTools {
 
   async dispose(): Promise<void> {
     this.unsubscribePeerRegistered();
+    await this._stopAllMacosBackgroundGuards();
     await this.managedConnectionAssociations;
   }
 
@@ -4975,13 +4979,43 @@ export class RobloxStudioTools {
     return this.instanceManager.listPlaytestProcesses(edit);
   }
 
+  private async _stopMacosBackgroundGuard(scopeInstanceId: string): Promise<void> {
+    const existing = this.activeBackgroundGuards.get(scopeInstanceId);
+    if (!existing) return;
+    this.activeBackgroundGuards.delete(scopeInstanceId);
+    await existing.stop();
+  }
+
+  private async _stopAllMacosBackgroundGuards(): Promise<void> {
+    const guards = [...this.activeBackgroundGuards.values()];
+    this.activeBackgroundGuards.clear();
+    await Promise.all(guards.map((guard) => guard.stop()));
+  }
+
+  private _holdMacosBackgroundGuardForGrace(
+    scopeInstanceId: string,
+    guard: MacosBackgroundGuardHandle,
+  ): MacosBackgroundGuardReport {
+    this.activeBackgroundGuards.set(scopeInstanceId, guard);
+    return guard.keepForGrace(this.macosBackgroundGraceMs, () => {
+      if (this.activeBackgroundGuards.get(scopeInstanceId) === guard) {
+        this.activeBackgroundGuards.delete(scopeInstanceId);
+      }
+    });
+  }
+
   private async _startMacosPlaytestBackgroundGuard(
     scopeInstanceId: string,
     readyTimeoutSec: number,
   ): Promise<MacosBackgroundGuardHandle> {
+    await this._stopMacosBackgroundGuard(scopeInstanceId);
     const edit = this._editInstanceForScope(scopeInstanceId);
     if (!edit) {
-      return { async stop() { return { status: 'skipped', reason: 'edit_peer_not_connected' }; } };
+      return {
+        isActive: false,
+        async stop() { return { status: 'skipped', reason: 'edit_peer_not_connected' }; },
+        keepForGrace() { return { status: 'skipped', reason: 'edit_peer_not_connected' }; },
+      };
     }
     return startMacosPlaytestBackgroundGuard({
       instance: {
@@ -4992,6 +5026,7 @@ export class RobloxStudioTools {
       },
       getManagedPid: () => this.instanceManager.getManagedProcessId(edit.instanceId),
       readyTimeoutMs: Math.max(1_000, Math.ceil(readyTimeoutSec * 1000)),
+      postReadyGraceMs: this.macosBackgroundGraceMs,
       adapter: this.macosBackgroundAdapter,
     });
   }
@@ -4999,6 +5034,12 @@ export class RobloxStudioTools {
   private _formatBackgroundHiding(report: MacosBackgroundGuardReport | undefined): Record<string, unknown> | undefined {
     if (!report) return undefined;
     if (report.status === 'active') {
+      if (report.graceMs !== undefined) {
+        return {
+          applied: true,
+          watchingGraceMs: report.graceMs,
+        };
+      }
       return {
         applied: true,
         hiddenProcesses: report.hiddenPids?.length ?? 0,
@@ -5456,11 +5497,15 @@ export class RobloxStudioTools {
       // A cancelled start leaves nobody to end the playtest it began.
       await this._teardownFailedStart(editTarget.instanceId, groupId);
       throw error;
-    } finally {
+    }
+    const launched = wait.ok;
+    const success = wait.ok && readiness?.ready === true;
+    if (success && backgroundGuard.isActive && this.macosBackgroundGraceMs > 0) {
+      backgroundReport = this._holdMacosBackgroundGuardForGrace(editTarget.instanceId, backgroundGuard);
+    } else {
       backgroundReport = await backgroundGuard.stop();
     }
     const backgroundHiding = this._formatBackgroundHiding(backgroundReport);
-    const launched = wait.ok;
     // Peers that never all registered leave a playtest nobody is told is
     // running; end it and close its windows, including ones still opening.
     // A start Studio refused opened no window: any open ones are another test's.
@@ -5468,7 +5513,6 @@ export class RobloxStudioTools {
       ? undefined
       : await this._teardownFailedStart(editTarget.instanceId, groupId);
     const state = await this._buildMultiplayerState(editTarget.instanceId);
-    const success = wait.ok && readiness?.ready === true;
     const runtimeStillConnected = this._runtimeTargetsForScope(editTarget.instanceId).length > 0;
     const definitelyFailed = state.phase === 'failed' && !runtimeStillConnected;
     if (definitelyFailed) await this.bridge.removeMultiplayerGroupEverywhere(groupId);
@@ -5597,7 +5641,13 @@ export class RobloxStudioTools {
         before + numPlayers,
         timeout ?? 30,
       );
-    } finally {
+    } catch (error) {
+      await backgroundGuard.stop();
+      throw error;
+    }
+    if (wait.ok && backgroundGuard.isActive && this.macosBackgroundGraceMs > 0) {
+      backgroundReport = this._holdMacosBackgroundGuardForGrace(scopeInstanceId, backgroundGuard);
+    } else {
       backgroundReport = await backgroundGuard.stop();
     }
     const backgroundHiding = this._formatBackgroundHiding(backgroundReport);
@@ -5691,6 +5741,13 @@ export class RobloxStudioTools {
       const group = this.bridge.getMultiplayerGroups().find((candidate) =>
         candidate.instanceIds.includes(instanceId)
       );
+      const controllerId = group?.controllerInstanceId ?? instanceId;
+      if (this.activeBackgroundGuards.has(controllerId)) {
+        await this._stopMacosBackgroundGuard(controllerId);
+      }
+      if (controllerId !== instanceId && this.activeBackgroundGuards.has(instanceId)) {
+        await this._stopMacosBackgroundGuard(instanceId);
+      }
       const hasRuntime = this._rolesForScope(instanceId).some(
         (role) => role === 'server' || /^client-\d+$/.test(role),
       );
@@ -5724,6 +5781,9 @@ export class RobloxStudioTools {
       candidate.instanceIds.includes(serverTarget.instanceId)
     );
     const scopeInstanceId = group?.controllerInstanceId ?? serverTarget.instanceId;
+    if (this.activeBackgroundGuards.has(scopeInstanceId)) {
+      await this._stopMacosBackgroundGuard(scopeInstanceId);
+    }
     const response = await this._requestPeer(
       '/api/multiplayer-test-end',
       { value: value ?? 'ended_by_mcp' },

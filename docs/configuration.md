@@ -130,13 +130,17 @@ On macOS, if the edit Studio is hidden or not frontmost when
 remembers the current frontmost app and watches for newly spawned test processes
 by parentage from that edit Studio (Server as its child, clients as children of
 the Server — never by app name, so other open Studios are left alone). As each
-test process appears or activates, it is hidden with public macOS APIs
-(`NSRunningApplication` / `System Events`), and focus is returned to the
-remembered app only if a test Studio started by this call took it — never if the
-user switched apps themselves. If macOS Accessibility permission is missing, the
-playtest still starts and the result reports `backgroundHiding.applied: false`
-with the reason. Set `ROBLOX_STUDIO_BACKGROUND_PLAYTEST=off` (or `0` / `false`)
-to disable this behavior. Windows and Linux are unchanged.
+test process appears or activates (or if playtest start raises the edit Studio
+itself), it is hidden with public macOS APIs (`NSRunningApplication` /
+`System Events`) — keeping the edit Studio hidden if it was hidden before — and
+focus is returned to the remembered app only if a Studio from this playtest took
+it, never if the user switched apps themselves. After `start` reports ready, the
+watcher stays running for a short 4 s grace period without delaying the reply
+and is stopped early if `end` or another `start` runs. If macOS Accessibility
+permission is missing, the playtest still starts and the result reports
+`backgroundHiding.applied: false` with the reason. Set
+`ROBLOX_STUDIO_BACKGROUND_PLAYTEST=off` (or `0` / `false`) to disable this
+behavior. Windows and Linux are unchanged.
 
 ## `execute_luau` runaway guard
 
@@ -150,11 +154,16 @@ adding lines, so user-relative line numbers and normal outputs stay unchanged:
 - **CPU running-time limit**: defaults to `20 s` of active running time
   (configurable per call via `timeout_s`, up to `300 s`), excluding time spent
   yielding in `task.wait` or async engine calls. Once tripped, user `pcall` /
-  `xpcall` cannot swallow the abort.
-- **Non-yieldable limit**: inside `table.sort` comparators, non-yieldable
-  metamethods, or user-created coroutines where yielding is unsafe or disallowed,
-  the guard never yields and aborts at `4 s` (or `timeout_s` if smaller), well
-  before Studio's default 10 s script-timeout dialog.
+  `xpcall` cannot swallow the abort; the error and result note that edits made
+  before the stop are not rolled back.
+- **Non-yieldable limit & post-return callbacks**: inside `table.sort`
+  comparators, non-yieldable metamethods, or user-created coroutines where
+  yielding is unsafe or disallowed, the guard never yields and aborts at `4 s`
+  (or `timeout_s` if smaller), well before Studio's default 10 s script-timeout
+  dialog. Once the root chunk returns, callbacks left behind (such as
+  `Heartbeat` listeners or `task.spawn` loops) have no cumulative budget — only
+  the continuous non-yielding limit applies per resumption, ending a runaway
+  resumption without poisoning later ones.
 - **Fallback and limits**: if instrumentation fails or rewritten code fails to
   compile while the original compiles, the original runs unchanged with a
   `guardWarning` in the result. Code inside `require()`d `ModuleScript`s and

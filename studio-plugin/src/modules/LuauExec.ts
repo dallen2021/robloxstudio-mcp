@@ -1,28 +1,28 @@
 /* eslint-disable */
 // Shared execute_luau machinery for edit/server (MetadataHandlers.executeLuau)
-// and the play-client peer (ClientBroker.handleExecuteLuau). Four things this
+// and the play-client peer (ClientBroker.handleExecuteLuau). Three things this
 // module owns:
 //
-//   1. Runaway-script guard (LuauGuard): instruments every loop body and
-//      runtime function body with a zero-newline check that yields briefly
-//      when continuous CPU time exceeds a slice (keeping Studio responsive)
-//      and aborts with a clear error once running time exceeds the budget
-//      (or well before Studio's 10s script timeout when non-yieldable).
-//      Once tripped, pcall/xpcall cannot swallow the stop. If rewriting fails
-//      or rewritten code fails to compile while the original compiles, the
-//      original runs unchanged and the result reports the warning.
-//
-//   2. The IIFE wrapper that captures print/warn, wraps require() so nested
+//   1. The IIFE wrapper that captures print/warn, wraps require() so nested
 //      ModuleScript load failures can recover the real LogService diagnostic,
 //      runs user code in xpcall, and always returns { ok, value, output } so
-//      the ModuleScript itself always returns exactly one value.
+//      the ModuleScript itself always returns exactly one value (otherwise
+//      `print("hi")` with no return would fail with "Module code did not
+//      return exactly one value").
 //
-//   3. The loadstring-then-ModuleScript-require fallback, with the parse-error
+//   2. The loadstring-then-ModuleScript-require fallback, with the parse-error
 //      recovery hack that pulls the real diagnostic from LogService.
 //
-//   4. Return-value formatting: tables get HttpService:JSONEncode'd so the
+//   3. Return-value formatting: tables get HttpService:JSONEncode'd so the
 //      caller sees `{"x":1,"y":2}` instead of `table: 0xaddr`; primitives
-//      pass through tostring.
+//      pass through tostring. The encode is pcall'd so cycles or
+//      non-serializable values gracefully fall back to tostring.
+//
+// Before this module existed, the client peer used a stripped-down
+// require-only execution path that lacked both the wrapper and the JSON
+// formatting, producing two well-known papercuts:
+//   - `print("hi")` (no return) failed with "Module code did not return..."
+//   - Returning a table yielded `table: 0xaddr` instead of structured data.
 
 import LuauGuard from "./LuauGuard";
 
@@ -33,6 +33,7 @@ interface WrapperResult {
 	ok?: boolean;
 	value?: unknown;
 	output?: defined;
+	abortedByGuard?: boolean;
 }
 
 interface ExecuteOptions {
@@ -48,32 +49,28 @@ interface ExecuteResult {
 	error?: string;
 	message?: string;
 	guardWarning?: string;
+	abortedByGuard?: boolean;
 }
 
 const PAYLOAD_INSTANCE_NAME = "__MCPExecLuauPayload";
 const REQUIRE_GENERIC_ERROR = "Requested module experienced an error while loading";
 
-// Default CPU running-time limit (seconds). BridgeService's request timeout is
-// 30s; 20s of running time (~21.5s wall time on a tight busy loop including
-// cooperative yields) stops runaways cleanly with a guard error well before
-// the bridge or ClientBroker request deadline expires.
+// Runaway guard defaults (dallen fork): 20s active CPU limit fits inside the
+// 30s bridge request timeout (leaving headroom for cooperative yields and
+// ClientBroker reserve), 0.2s slice keeps ordinary bulk edits atomic without
+// yielding, and 4s non-yieldable limit stays well below Studio's 10s dialog.
 const DEFAULT_MAX_RUN_SECONDS = 20;
 const MAX_ALLOWED_RUN_SECONDS = 300;
-// Continuous running time before yielding one frame when yieldable.
-// 200ms lets ordinary bulk edits and single-step playtest scripts finish
-// atomically without yielding, while keeping Studio responsive on long loops.
 const DEFAULT_SLICE_SECONDS = 0.2;
-// Continuous non-yieldable running time before aborting (e.g. inside
-// table.sort comparators, metamethods, or user coroutines). Well below
-// Studio's default 10s ScriptTimeout dialog threshold.
 const DEFAULT_MAX_UNYIELDABLE_SECONDS = 4;
 
 // Number of lines the wrapper emits BEFORE the first line of user code.
 // Used both inside the wrapper (Luau __mcp_LINE_OFFSET) and on the TS side
 // (remapPayloadLines, for compile errors recovered from LogService) so user
-// code errors report user-relative line numbers instead of wrapper lines.
-// Keep in sync with buildWrapper below (verified by unit tests).
-const WRAPPER_LINE_OFFSET = 176;
+// code errors report user-relative line numbers instead of the inflated
+// "line 49" the wrapper would otherwise expose. If you reorder buildWrapper's
+// prefix lines, update this constant.
+const WRAPPER_LINE_OFFSET = 226;
 
 function clampPositive(value: number | undefined, fallback: number, ceiling: number): number {
 	if (value === undefined || value !== value || value <= 0 || value === math.huge) {
@@ -105,6 +102,8 @@ function buildWrapper(
 ): string {
 	// If you reorder the prefix lines below, update WRAPPER_LINE_OFFSET to
 	// match the number of lines emitted BEFORE the ${code} substitution.
+	// The constant is mirrored inside the wrapper (__mcp_LINE_OFFSET) and
+	// used by remapPayloadLines on the TS side.
 	const userLines = countLines(code);
 	const payloadPattern = luaPatternEscape(payloadInstanceName);
 	const maxRun = clampPositive(options?.maxRunSeconds, DEFAULT_MAX_RUN_SECONDS, MAX_ALLOWED_RUN_SECONDS);
@@ -132,6 +131,7 @@ function buildWrapper(
 \tlocal __mcp_floor = math.floor
 \tlocal __mcp_format = string.format
 \tlocal __mcp_running = coroutine.running
+\tlocal __mcp_status = coroutine.status
 \tlocal __mcp_isyieldable = coroutine.isyieldable
 \tlocal __mcp_task_wait = task and task.wait
 \tlocal __mcp_task_defer = task and task.defer
@@ -149,8 +149,18 @@ function buildWrapper(
 \tlocal __mcp_yielded = false
 \tlocal __mcp_armed = false
 \tlocal __mcp_tripped = nil
+\tlocal __mcp_root_done = false
+\tlocal __mcp_resumption_tripped = nil
+\tlocal __mcp_resumption_thread = nil
 \tlocal function __mcp_canary()
 \t\t__mcp_armed = false
+\t\tif __mcp_root_done then
+\t\t\t__mcp_yielded = true
+\t\t\t__mcp_resumption_tripped = nil
+\t\t\t__mcp_resumption_thread = nil
+\t\t\t__mcp_guard_c = 0
+\t\t\treturn
+\t\tend
 \t\tif not __mcp_yielded and not __mcp_tripped then
 \t\t\t__mcp_run_time += __mcp_max(0, __mcp_clock() - __mcp_last_clock)
 \t\t\t__mcp_yielded = true
@@ -168,18 +178,57 @@ function buildWrapper(
 \t\t__mcp_guard_c = 0
 \t\t__mcp_error(reason, 0)
 \tend
+\tlocal function __mcp_trip_resumption(reason)
+\t\t__mcp_resumption_tripped = reason
+\t\t__mcp_guard_c = 0
+\t\t__mcp_error(reason, 0)
+\tend
 \tlocal function __mcp_guard_check()
 \t\tif __mcp_tripped then
 \t\t\t__mcp_guard_c = 0
 \t\t\t__mcp_error(__mcp_tripped, 0)
 \t\tend
 \t\tlocal now = __mcp_clock()
+\t\tif __mcp_root_done then
+\t\t\tlocal cur_thread = __mcp_running()
+\t\t\tlocal prev_dead = __mcp_resumption_thread ~= nil and __mcp_resumption_thread ~= cur_thread and __mcp_status(__mcp_resumption_thread) == "dead"
+\t\t\tif __mcp_yielded or prev_dead then
+\t\t\t\t__mcp_yielded = false
+\t\t\t\t__mcp_resumption_tripped = nil
+\t\t\t\t__mcp_resumption_thread = cur_thread
+\t\t\t\t__mcp_last_clock = now
+\t\t\t\t__mcp_slice_start = now
+\t\t\t\t__mcp_stride = 1
+\t\t\t\t__mcp_guard_c = 1
+\t\t\t\t__mcp_arm()
+\t\t\t\treturn
+\t\t\tend
+\t\t\tif __mcp_resumption_tripped then
+\t\t\t\t__mcp_guard_c = 0
+\t\t\t\t__mcp_error(__mcp_resumption_tripped, 0)
+\t\t\tend
+\t\t\tif __mcp_resumption_thread == nil then
+\t\t\t\t__mcp_resumption_thread = cur_thread
+\t\t\tend
+\t\t\tlocal dt = __mcp_max(0, now - __mcp_last_clock)
+\t\t\t__mcp_last_clock = now
+\t\t\tif now - __mcp_slice_start >= __mcp_MAX_UNYIELDABLE then
+\t\t\t\t__mcp_trip_resumption(__mcp_format("Execution aborted by runaway guard: callback exceeded %.2fs continuous non-yielding time limit. Edits made before the stop are not rolled back.", __mcp_MAX_UNYIELDABLE))
+\t\t\tend
+\t\t\tif dt < 0.0005 then
+\t\t\t\t__mcp_stride = __mcp_min(__mcp_MAX_STRIDE, __mcp_stride * 4)
+\t\t\telse
+\t\t\t\t__mcp_stride = __mcp_max(1, __mcp_min(__mcp_MAX_STRIDE, __mcp_floor(__mcp_stride * (__mcp_TARGET_DT / dt))))
+\t\t\tend
+\t\t\t__mcp_guard_c = __mcp_stride
+\t\t\treturn
+\t\tend
 \t\tif __mcp_yielded then
 \t\t\t__mcp_yielded = false
 \t\t\t__mcp_last_clock = now
 \t\t\t__mcp_slice_start = now
 \t\t\tif __mcp_run_time >= __mcp_MAX_RUN then
-\t\t\t\t__mcp_trip(__mcp_format("Execution aborted by runaway guard: exceeded %.2fs running time limit", __mcp_MAX_RUN))
+\t\t\t\t__mcp_trip(__mcp_format("Execution aborted by runaway guard: exceeded %.2fs running time limit. Pass timeout_s (up to %d) to execute_luau for a legitimately long job. Edits made before the stop are not rolled back.", __mcp_MAX_RUN, ${MAX_ALLOWED_RUN_SECONDS}))
 \t\t\tend
 \t\t\t__mcp_stride = 1
 \t\t\t__mcp_guard_c = 1
@@ -190,7 +239,7 @@ function buildWrapper(
 \t\t__mcp_run_time += dt
 \t\t__mcp_last_clock = now
 \t\tif __mcp_run_time >= __mcp_MAX_RUN then
-\t\t\t__mcp_trip(__mcp_format("Execution aborted by runaway guard: exceeded %.2fs running time limit", __mcp_MAX_RUN))
+\t\t\t__mcp_trip(__mcp_format("Execution aborted by runaway guard: exceeded %.2fs running time limit. Pass timeout_s (up to %d) to execute_luau for a legitimately long job. Edits made before the stop are not rolled back.", __mcp_MAX_RUN, ${MAX_ALLOWED_RUN_SECONDS}))
 \t\tend
 \t\tlocal slice = now - __mcp_slice_start
 \t\tif slice >= __mcp_SLICE then
@@ -207,7 +256,7 @@ function buildWrapper(
 \t\t\t\t__mcp_arm()
 \t\t\t\treturn
 \t\t\telseif slice >= __mcp_MAX_UNYIELDABLE then
-\t\t\t\t__mcp_trip(__mcp_format("Execution aborted by runaway guard: exceeded %.2fs non-yieldable running time limit", __mcp_MAX_UNYIELDABLE))
+\t\t\t\t__mcp_trip(__mcp_format("Execution aborted by runaway guard: exceeded %.2fs non-yieldable running time limit (cannot yield in this context). Pass timeout_s (up to %d) to execute_luau if a higher total limit is needed, or avoid long non-yielding work. Edits made before the stop are not rolled back.", __mcp_MAX_UNYIELDABLE, ${MAX_ALLOWED_RUN_SECONDS}))
 \t\t\tend
 \t\tend
 \t\tif dt < 0.0005 then
@@ -297,6 +346,10 @@ ${code}
 \t\t--   * "Workspace.__MCPExecLuauPayload:N" — ModuleScript:require fallback path
 \t\t--   * "[string \\"return ((function()...\\"]:N" — loadstring() (default in plugin)
 \t\t-- Subtract LINE_OFFSET to get the user-relative number, then clamp.
+\t\t-- Clamping matters for unclosed constructs ("local x = (") where the
+\t\t-- parser keeps reading into wrapper postamble and reports a payload
+\t\t-- line past user EOF. Without clamping, that frames wrapper postamble
+\t\t-- as user code.
 \t\tlocal function __mcp_user_line(payload_n)
 \t\t\tlocal user_n = payload_n - __mcp_LINE_OFFSET
 \t\t\tif user_n < 1 then return "1" end
@@ -324,13 +377,23 @@ ${code}
 \t\tlocal raw = debug.traceback(tostring(err), 2)
 \t\tlocal kept = {}
 \t\tfor line in string.gmatch(raw, "[^\\n]+") do
+\t\t\t-- Extract referenced line number (either chunk-name format).
 \t\t\tlocal num_str = string.match(line, "__MCPExecLuauPayload:(%d+)")
 \t\t\t\tor string.match(line, '%[string "[^"]+"%]:(%d+)')
 \t\t\tlocal n = num_str and tonumber(num_str)
+\t\t\t-- Strip the "in function '__mcp_run'" annotation before doing
+\t\t\t-- any filtering, because user-code frames carry that suffix —
+\t\t\t-- the entire user payload is hosted inside __mcp_run, so EVERY
+\t\t\t-- user frame would otherwise match a naive "__mcp_" filter and
+\t\t\t-- get dropped. Strip first, then apply filters.
 \t\t\tline = (string.gsub(line, " in function '__mcp_run'", ""))
 \t\t\tlocal skip = string.find(line, "MCPPlugin", 1, true)
 \t\t\t\tor string.find(line, "__mcp_", 1, true)
 \t\t\t\tor string.find(line, "in function 'xpcall'", 1, true)
+\t\t\t-- Frame lines pointing at wrapper preamble/postamble (outside
+\t\t\t-- user range) are wrapper internals — drop them. Lines without
+\t\t\t-- a payload-chunk line number (the traceback header / engine
+\t\t\t-- C frames) are kept; remap is a no-op for them.
 \t\t\tif n and (n <= __mcp_LINE_OFFSET or n > __mcp_LINE_OFFSET + __mcp_USER_LINES) then
 \t\t\t\tskip = true
 \t\t\tend
@@ -343,8 +406,13 @@ ${code}
 \t__mcp_arm()
 \tlocal ok, errOrValue = xpcall(__mcp_run, __mcp_traceback)
 \tif __mcp_tripped then
-\t\treturn { ok = false, value = __mcp_tripped, output = __mcp_output }
+\t\treturn { ok = false, value = __mcp_tripped, output = __mcp_output, abortedByGuard = true }
 \tend
+\t__mcp_root_done = true
+\t__mcp_yielded = true
+\t__mcp_resumption_tripped = nil
+\t__mcp_resumption_thread = nil
+\t__mcp_guard_c = 0
 \treturn { ok = ok, value = errOrValue, output = __mcp_output }
 end)())`;
 }
@@ -354,6 +422,13 @@ end)())`;
 // references the payload module's line number directly, and never passes
 // through the IIFE's runtime wrapper.
 function remapPayloadLines(s: string, userLines: number, payloadInstanceName = PAYLOAD_INSTANCE_NAME): string {
+	// Mirror of the Lua __mcp_remap inside the wrapper, for paths that
+	// don't pass through the IIFE (compile errors recovered from
+	// LogService, the immediate loadstring compileError surface). Same
+	// two-format coverage plus the same clamp: unclosed user constructs
+	// let the parser consume wrapper postamble, so the raw payload line
+	// is sometimes well past user EOF — clamp to [1, userLines] and
+	// annotate so the error doesn't say "user_code:49" for one-line input.
 	const userLine = (payload: number): string => {
 		const u = payload - WRAPPER_LINE_OFFSET;
 		if (u < 1) return "1";
@@ -390,12 +465,19 @@ function runViaModuleScript(wrapped: string, userLines: number): WrapperResult {
 	});
 	if (!okSet) {
 		m.Destroy();
+		// error(..., 0) suppresses the "user_MCPPlugin.rbxmx.MCPPlugin.modules.LuauExec:N:"
+		// prefix that error() would otherwise prepend, keeping the visible
+		// message focused on the user-actionable error rather than our path.
 		error(`ModuleScript Source set failed: ${tostring(setErr)}`, 0);
 	}
 	m.Parent = game.GetService("Workspace");
 	const [okReq, reqResult] = pcall(() => require(m));
 	m.Destroy();
 	if (!okReq) {
+		// Compile errors reference the payload module's line number directly
+		// — remap + clamp to user-relative line numbers so `local x = 1 +`
+		// reports :1: instead of :23:, and reports the clamp annotation
+		// when the parser ran off the end of user code into wrapper code.
 		error(recoverPayloadRequireError(reqResult, userLines, PAYLOAD_INSTANCE_NAME), 0);
 	}
 	return reqResult as unknown as WrapperResult;
@@ -426,6 +508,9 @@ function recoverPayloadRequireError(
 	historyStart = 0,
 ): string {
 	let errMsg = tostring(err);
+	// pcall(require, m) collapses parse/compile failures into the canned
+	// engine string. The real diagnostic is emitted to LogService on the
+	// next engine frame — give it ~50ms to land then scan backward.
 	if (errMsg === REQUIRE_GENERIC_ERROR) {
 		task.wait(0.05);
 		const payloadPathPrefix = `Workspace.${payloadInstanceName}:`;
@@ -463,13 +548,11 @@ function execute(code: string, options?: ExecuteOptions): ExecuteResult {
 		if (guardedWrapped !== undefined) {
 			const [okGuarded, guardedResult] = pcall(() => runViaModuleScript(guardedWrapped, userLines));
 			if (okGuarded) return guardedResult as unknown as WrapperResult;
-			// Rewritten module failed to compile; retry original unchanged.
 			const [okOrig, origResult] = pcall(() => runViaModuleScript(originalWrapped, userLines));
 			if (okOrig) {
 				guardWarning = `Runaway guard skipped: rewritten code failed to compile (${tostring(guardedResult)}); ran original code unchanged.`;
 				return origResult as unknown as WrapperResult;
 			}
-			// Original also failed to compile: surface the original's compile error without guard warning.
 			guardWarning = undefined;
 			error(origResult, 0);
 		}
@@ -488,7 +571,6 @@ function execute(code: string, options?: ExecuteOptions): ExecuteResult {
 			if (isLoadstringUnavailable(compileError)) {
 				return runModuleWithFallback();
 			}
-			// Rewritten source failed to compile; check whether the original compiles.
 			const [origFn, origCompileError] = loadstring(originalWrapped);
 			if (origFn) {
 				guardWarning = `Runaway guard skipped: rewritten code failed to compile (${remapPayloadLines(tostring(compileError), userLines)}); ran original code unchanged.`;
@@ -538,6 +620,15 @@ function execute(code: string, options?: ExecuteOptions): ExecuteResult {
 				? `Code executed successfully (${guardWarning})`
 				: "Code executed successfully",
 			...(guardWarning !== undefined ? { guardWarning } : {}),
+		};
+	}
+	if (r.abortedByGuard === true) {
+		return {
+			success: false,
+			error: r.value !== undefined ? tostring(r.value) : "(unknown error)",
+			output,
+			message: "Code execution aborted by runaway guard; edits made before the stop are not rolled back.",
+			abortedByGuard: true,
 		};
 	}
 	return {
