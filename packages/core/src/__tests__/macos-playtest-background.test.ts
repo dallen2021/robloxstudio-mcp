@@ -168,6 +168,34 @@ describe('macOS multiplayer playtest background hiding', () => {
     expect(behindEdit.onAppUnhidden(1000)).toEqual({});
   });
 
+  test('state machine gives focus back when macOS falls back to Finder after a test window, unless the user clicked', () => {
+    const tree = [
+      { pid: 1000, ppid: 1, command: '/Applications/RobloxStudio.app/Contents/MacOS/RobloxStudio' },
+      { pid: 1001, ppid: 1000, command: '/Applications/RobloxStudio.app/Contents/MacOS/RobloxStudio -task StartServer' },
+    ];
+    const start = () => {
+      const state = new MacosBackgroundGuardState(1000, 100, [], { finderPid: 50 });
+      state.onProcessSnapshot(tree, 1001, 1_000);
+      return state;
+    };
+
+    const fallback = start();
+    expect(fallback.onAppActivated(50, 1_300)).toEqual({ restoreFocusPid: 100 });
+    expect(fallback.userSwitchedApp).toBe(false);
+
+    const clicked = start();
+    expect(clicked.onAppActivated(50, 1_300, true)).toEqual({});
+    expect(clicked.userSwitchedApp).toBe(true);
+
+    const later = start();
+    expect(later.onAppActivated(50, 2_500)).toEqual({});
+    expect(later.userSwitchedApp).toBe(true);
+
+    const otherApp = start();
+    expect(otherApp.onAppActivated(60, 1_300)).toEqual({});
+    expect(otherApp.userSwitchedApp).toBe(true);
+  });
+
   test('state machine ignores another agent Studio and does not hide it', () => {
     const state = new MacosBackgroundGuardState(1000, 100);
     const processes: MacosProcessEntry[] = [

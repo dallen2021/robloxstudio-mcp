@@ -47,6 +47,8 @@ export interface MacosWatcherSummary {
 }
 
 export const DEFAULT_POST_READY_GRACE_MS = 4_000;
+/** How long after a test window held focus macOS may still hand focus to Finder by itself. */
+export const FINDER_FALLBACK_WINDOW_MS = 1_000;
 
 export interface MacosBackgroundGuardReport {
   status: 'not_darwin' | 'disabled' | 'not_needed' | 'skipped' | 'accessibility_missing' | 'active' | 'error';
@@ -243,13 +245,16 @@ export class MacosBackgroundGuardState {
   private userSwitched = false;
   private restoredCount = 0;
   private restoringFocusUntil = 0;
+  private lastTestFocusAt = Number.NEGATIVE_INFINITY;
+  private readonly finderPid: number | null;
 
   constructor(
     editPid: number,
     savedFrontmostPid: number | null,
     preexistingDescendants: number[] = [],
-    options: { editWasHidden?: boolean } = {},
+    options: { editWasHidden?: boolean; finderPid?: number | null } = {},
   ) {
+    this.finderPid = options.finderPid ?? null;
     this.editPid = editPid;
     this.editWasHidden = Boolean(options.editWasHidden);
     this.savedFrontmostPid = savedFrontmostPid !== editPid ? savedFrontmostPid : null;
@@ -295,8 +300,12 @@ export class MacosBackgroundGuardState {
   }
 
   /** Called when macOS reports an app activated (`NSWorkspaceDidActivateApplicationNotification`). */
-  onAppActivated(pid: number | null, nowMs: number): { hidePid?: number; restoreFocusPid?: number } {
-    return this.handleFrontmost(pid, nowMs);
+  onAppActivated(
+    pid: number | null,
+    nowMs: number,
+    recentClick = false,
+  ): { hidePid?: number; restoreFocusPid?: number } {
+    return this.handleFrontmost(pid, nowMs, recentClick);
   }
 
   /** Called when macOS reports an app unhidden (`NSWorkspaceDidUnhideApplicationNotification`). */
@@ -311,13 +320,14 @@ export class MacosBackgroundGuardState {
     return {};
   }
 
-  private handleFrontmost(frontPid: number | null, nowMs: number): {
+  private handleFrontmost(frontPid: number | null, nowMs: number, recentClick = false): {
     hidePid?: number;
     restoreFocusPid?: number;
   } {
     if (frontPid === null || frontPid <= 0) return {};
     if (this.testPids.has(frontPid)) {
       this.hidden.add(frontPid);
+      this.lastTestFocusAt = nowMs;
       if (!this.userSwitched && this.savedFrontmostPid !== null && this.savedFrontmostPid !== frontPid) {
         this.restoredCount++;
         this.restoringFocusUntil = nowMs + 150;
@@ -329,6 +339,7 @@ export class MacosBackgroundGuardState {
     // at start. Restore focus like a test process (and re-hide it if it was
     // hidden before) without treating it as a user app switch.
     if (frontPid === this.editPid) {
+      this.lastTestFocusAt = nowMs;
       const hidePid = this.editWasHidden ? this.editPid : undefined;
       if (!this.userSwitched && this.savedFrontmostPid !== null && this.savedFrontmostPid !== frontPid) {
         this.restoredCount++;
@@ -336,6 +347,20 @@ export class MacosBackgroundGuardState {
         return { hidePid, restoreFocusPid: this.savedFrontmostPid };
       }
       return { hidePid };
+    }
+    // macOS falls back to Finder when the active test window is hidden. Without
+    // a click that is not the user's choice, so give focus back.
+    if (
+      frontPid === this.finderPid &&
+      !this.userSwitched &&
+      !recentClick &&
+      this.savedFrontmostPid !== null &&
+      this.savedFrontmostPid !== frontPid &&
+      nowMs - this.lastTestFocusAt <= FINDER_FALLBACK_WINDOW_MS
+    ) {
+      this.restoredCount++;
+      this.restoringFocusUntil = nowMs + 150;
+      return { restoreFocusPid: this.savedFrontmostPid };
     }
     if (
       this.savedFrontmostPid !== null &&
@@ -463,6 +488,7 @@ const hiddenPids = new Set();
 let userSwitchedApp = false;
 let focusRestored = 0;
 let restoringFocusUntil = 0;
+let lastTestFocusAt = 0;
 let watcherError = undefined;
 const startedAt = Date.now();
 
@@ -529,6 +555,16 @@ function findDescendants(byPid, list) {
   return found;
 }
 
+function isFinder(pid) {
+  const app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(pid);
+  return !isObjcNil(app) && ObjC.unwrap(app.bundleIdentifier) === "com.apple.finder";
+}
+
+function clickedRecently() {
+  // kCGEventSourceStateHIDSystemState = 1, kCGEventLeftMouseDown = 1
+  return Number($.CGEventSourceSecondsSinceLastEventType(1, 1)) < 0.6;
+}
+
 function hidePid(pid, trackTest) {
   const app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(pid);
   if (isObjcNil(app) || app.isTerminated) return;
@@ -572,16 +608,29 @@ function restoreFocus(expectedTestPid) {
 
 function checkFrontmost(frontPid) {
   if (!frontPid || frontPid <= 0) return;
+  // Give focus back before hiding: a Studio that is still launching answers a
+  // hide slowly, and hiding the active app makes macOS pick the next one itself.
   if (testPids.has(frontPid)) {
-    hidePid(frontPid, true);
+    lastTestFocusAt = Date.now();
     restoreFocus(frontPid);
+    hidePid(frontPid, true);
     return;
   }
   if (frontPid === editPid) {
+    lastTestFocusAt = Date.now();
+    restoreFocus(editPid);
     if (editWasHidden) {
       hidePid(editPid, false);
     }
-    restoreFocus(editPid);
+    return;
+  }
+  // macOS falls back to Finder when the active test window goes away. Without a
+  // click that is not the user's choice, so give focus back.
+  if (
+    !userSwitchedApp && savedFrontmostPid !== null && frontPid !== savedFrontmostPid &&
+    Date.now() - lastTestFocusAt <= ${FINDER_FALLBACK_WINDOW_MS} && isFinder(frontPid) && !clickedRecently()
+  ) {
+    restoreFocus(frontPid);
     return;
   }
   if (savedFrontmostPid !== null && frontPid !== savedFrontmostPid && Date.now() > restoringFocusUntil) {
@@ -598,16 +647,15 @@ function refreshAndEnforce() {
   const front = ws.frontmostApplication;
   const frontPid = !isObjcNil(front) ? Number(front.processIdentifier) : null;
   for (const pid of descendants) {
-    if (preexisting.has(pid)) continue;
-    if (!testPids.has(pid)) {
-      testPids.add(pid);
-    }
-    hidePid(pid, true);
+    if (!preexisting.has(pid)) testPids.add(pid);
+  }
+  checkFrontmost(frontPid);
+  for (const pid of testPids) {
+    if (pid !== frontPid) hidePid(pid, true);
   }
   if (editWasHidden) {
     hidePid(editPid, false);
   }
-  checkFrontmost(frontPid);
   return true;
 }
 
