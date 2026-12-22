@@ -187,7 +187,12 @@ describe('macOS multiplayer playtest background hiding', () => {
     expect(clicked.onAppActivated(50, 1_300, true)).toEqual({});
     expect(clicked.userSwitchedApp).toBe(true);
 
+    // The watcher was held up for two seconds, but nobody clicked.
+    const heldUp = start();
+    expect(heldUp.onAppActivated(50, 3_300)).toEqual({ restoreFocusPid: 100 });
+
     const later = start();
+    later.onProcessSnapshot(tree, 100, 2_450);
     expect(later.onAppActivated(50, 2_500)).toEqual({});
     expect(later.userSwitchedApp).toBe(true);
 

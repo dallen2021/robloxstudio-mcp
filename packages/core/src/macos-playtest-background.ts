@@ -49,6 +49,8 @@ export interface MacosWatcherSummary {
 export const DEFAULT_POST_READY_GRACE_MS = 4_000;
 /** How long after a test window held focus macOS may still hand focus to Finder by itself. */
 export const FINDER_FALLBACK_WINDOW_MS = 1_000;
+/** How long a test window may ignore a plain hide before System Events is asked to do it. */
+export const SLOW_HIDE_FALLBACK_MS = 2_000;
 
 export interface MacosBackgroundGuardReport {
   status: 'not_darwin' | 'disabled' | 'not_needed' | 'skipped' | 'accessibility_missing' | 'active' | 'error';
@@ -246,6 +248,7 @@ export class MacosBackgroundGuardState {
   private restoredCount = 0;
   private restoringFocusUntil = 0;
   private lastTestFocusAt = Number.NEGATIVE_INFINITY;
+  private lastLookAt = Number.NEGATIVE_INFINITY;
   private readonly finderPid: number | null;
 
   constructor(
@@ -324,6 +327,9 @@ export class MacosBackgroundGuardState {
     hidePid?: number;
     restoreFocusPid?: number;
   } {
+    // A slow app can hold a look up, so "recent" counts from the previous look.
+    const previousLookAt = this.lastLookAt;
+    this.lastLookAt = nowMs;
     if (frontPid === null || frontPid <= 0) return {};
     if (this.testPids.has(frontPid)) {
       this.hidden.add(frontPid);
@@ -356,7 +362,7 @@ export class MacosBackgroundGuardState {
       !recentClick &&
       this.savedFrontmostPid !== null &&
       this.savedFrontmostPid !== frontPid &&
-      nowMs - this.lastTestFocusAt <= FINDER_FALLBACK_WINDOW_MS
+      previousLookAt - this.lastTestFocusAt <= FINDER_FALLBACK_WINDOW_MS
     ) {
       this.restoredCount++;
       this.restoringFocusUntil = nowMs + 150;
@@ -454,6 +460,8 @@ ObjC.import("AppKit");
 ObjC.import("Foundation");
 ObjC.import("ApplicationServices");
 
+ObjC.bindFunction("kill", ["int", ["int", "int"]]);
+
 const env = $.NSProcessInfo.processInfo.environment;
 function isObjcNil(v) {
   return !v || (typeof v.isNil === "function" && v.isNil());
@@ -489,14 +497,22 @@ let userSwitchedApp = false;
 let focusRestored = 0;
 let restoringFocusUntil = 0;
 let lastTestFocusAt = 0;
+// Start of this and the previous pass: a slow app can hold a pass up, so
+// "recent" is judged from the last time the watcher really looked.
+let passAt = Date.now();
+let previousPassAt = passAt;
+const firstHideAt = new Map();
+// Studio processes looked up so far. Listing every process takes ps a quarter
+// of a second on a busy Mac, so only new Studio pids are ever asked about.
+const known = new Map();
 let watcherError = undefined;
 const startedAt = Date.now();
 
-function runPs() {
+function runPs(pids) {
   try {
     const task = $.NSTask.alloc.init;
     task.executableURL = $.NSURL.fileURLWithPath("/bin/ps");
-    task.arguments = $(["-axo", "pid=,ppid=,command="]);
+    task.arguments = $(["-o", "pid=,ppid=,command=", "-p", pids.join(",")]);
     const pipe = $.NSPipe.pipe;
     task.standardOutput = pipe;
     task.standardError = $.NSPipe.pipe;
@@ -516,7 +532,6 @@ function isStudioCmd(cmd) {
 }
 
 function parsePs(stdout) {
-  const byPid = new Map();
   const list = [];
   for (const raw of stdout.split("\n")) {
     const line = raw.trim();
@@ -526,11 +541,34 @@ function parsePs(stdout) {
     const pid = Number(m[1]);
     const ppid = Number(m[2]);
     if (!Number.isFinite(pid) || pid <= 0) continue;
-    const entry = { pid, ppid, command: m[3] };
-    byPid.set(pid, entry);
-    list.push(entry);
+    list.push({ pid, ppid, command: m[3] });
   }
-  return { byPid, list };
+  return list;
+}
+
+function runningStudioPids() {
+  const pids = [];
+  const apps = ws.runningApplications;
+  for (let i = 0; i < apps.count; i++) {
+    const app = apps.objectAtIndex(i);
+    const url = app.executableURL;
+    if (!isObjcNil(url) && ObjC.unwrap(url.lastPathComponent) === "RobloxStudio") pids.push(Number(app.processIdentifier));
+  }
+  return pids;
+}
+
+function learnStudios(extraPid) {
+  const running = runningStudioPids();
+  if (extraPid && !running.includes(extraPid)) running.push(extraPid);
+  let fresh = running.filter((pid) => pid > 0 && pid !== editPid && !known.has(pid));
+  // A parent that isn't listed as an app yet is looked up from its child.
+  for (let depth = 0; depth < 8 && fresh.length > 0; depth++) {
+    const entries = parsePs(runPs(fresh)).filter((entry) => isStudioCmd(entry.command));
+    for (const entry of entries) known.set(entry.pid, entry);
+    fresh = entries
+      .map((entry) => entry.ppid)
+      .filter((pid) => pid > 1 && pid !== editPid && !known.has(pid));
+  }
 }
 
 function findDescendants(byPid, list) {
@@ -560,9 +598,14 @@ function isFinder(pid) {
   return !isObjcNil(app) && ObjC.unwrap(app.bundleIdentifier) === "com.apple.finder";
 }
 
+function beginPass() {
+  previousPassAt = passAt;
+  passAt = Date.now();
+}
+
 function clickedRecently() {
   // kCGEventSourceStateHIDSystemState = 1, kCGEventLeftMouseDown = 1
-  return Number($.CGEventSourceSecondsSinceLastEventType(1, 1)) < 0.6;
+  return Number($.CGEventSourceSecondsSinceLastEventType(1, 1)) < 0.6 + (Date.now() - previousPassAt) / 1000;
 }
 
 function hidePid(pid, trackTest) {
@@ -570,7 +613,10 @@ function hidePid(pid, trackTest) {
   if (isObjcNil(app) || app.isTerminated) return;
   if (!app.isHidden) {
     const hid = Boolean(app.hide);
-    if (!hid && !app.isHidden) {
+    if (!firstHideAt.has(pid)) firstHideAt.set(pid, Date.now());
+    // The next pass simply tries again. System Events waits for the app to
+    // answer, which a launching Studio does late, so it is only a last resort.
+    if (!hid && !app.isHidden && Date.now() - firstHideAt.get(pid) > ${SLOW_HIDE_FALLBACK_MS}) {
       try {
         const se = Application("System Events");
         const procs = se.processes.whose({ unixId: pid })();
@@ -608,12 +654,12 @@ function restoreFocus(expectedTestPid) {
 
 function checkFrontmost(frontPid) {
   if (!frontPid || frontPid <= 0) return;
-  // Give focus back before hiding: a Studio that is still launching answers a
-  // hide slowly, and hiding the active app makes macOS pick the next one itself.
+  // Give focus back and leave the hiding to the next pass: hiding an app that
+  // is still active makes macOS pick the next app itself, usually Finder.
   if (testPids.has(frontPid)) {
     lastTestFocusAt = Date.now();
     restoreFocus(frontPid);
-    hidePid(frontPid, true);
+    if (userSwitchedApp || savedFrontmostPid === null) hidePid(frontPid, true);
     return;
   }
   if (frontPid === editPid) {
@@ -628,7 +674,7 @@ function checkFrontmost(frontPid) {
   // click that is not the user's choice, so give focus back.
   if (
     !userSwitchedApp && savedFrontmostPid !== null && frontPid !== savedFrontmostPid &&
-    Date.now() - lastTestFocusAt <= ${FINDER_FALLBACK_WINDOW_MS} && isFinder(frontPid) && !clickedRecently()
+    previousPassAt - lastTestFocusAt <= ${FINDER_FALLBACK_WINDOW_MS} && isFinder(frontPid) && !clickedRecently()
   ) {
     restoreFocus(frontPid);
     return;
@@ -638,12 +684,13 @@ function checkFrontmost(frontPid) {
   }
 }
 
-function refreshAndEnforce() {
-  const parsed = parsePs(runPs());
-  if (parentPid > 0 && !parsed.byPid.has(parentPid)) {
+function refreshAndEnforce(extraPid) {
+  beginPass();
+  if (parentPid > 0 && $.kill(parentPid, 0) !== 0) {
     return false; // parent Node server exited; stop cleanly
   }
-  const descendants = findDescendants(parsed.byPid, parsed.list);
+  learnStudios(extraPid);
+  const descendants = findDescendants(known, Array.from(known.values()));
   const front = ws.frontmostApplication;
   const frontPid = !isObjcNil(front) ? Number(front.processIdentifier) : null;
   for (const pid of descendants) {
@@ -670,8 +717,9 @@ ObjC.registerSubclass({
         const pid = !isObjcNil(app) ? Number(app.processIdentifier) : null;
         if (pid && !testPids.has(pid) && pid !== savedFrontmostPid && pid !== editPid) {
           // Brand-new child may activate before the 50ms poll saw it; check parentage now.
-          refreshAndEnforce();
+          refreshAndEnforce(pid);
         } else if (pid) {
+          beginPass();
           checkFrontmost(pid);
         }
       }
@@ -696,7 +744,7 @@ ObjC.registerSubclass({
         const app = !isObjcNil(info) ? info.objectForKey($.NSWorkspaceApplicationKey) : null;
         const pid = !isObjcNil(app) ? Number(app.processIdentifier) : null;
         if (pid && !preexisting.has(pid)) {
-          refreshAndEnforce();
+          refreshAndEnforce(pid);
         }
       }
     },
