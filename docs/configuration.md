@@ -218,8 +218,10 @@ exits; the new session takes the port and installs its plugin. Connected
 Studios reconnect to the new owner with the same instance IDs, and managed
 Studio launches carry over through the on-disk instance registry. A port owner
 whose client is still attached never hands the port over, so sessions on the
-same port do not take it from each other. `SIGTERM`, `SIGINT` and `SIGHUP` still
-shut the server down at once.
+same port do not take it from each other, and no owner hands it to an older
+build. A client that stops its session with `SIGTERM`, `SIGINT` or `SIGHUP`
+counts as gone, the same as one that closes stdin; the same signals sent to the
+server process itself (the `pid` under `broker` in `/health`) shut it down at once.
 
 Set `ROBLOX_STUDIO_BROKER_IDLE_EXIT_MS=0` to end the server with its MCP client
 as before. On Windows the server always does.

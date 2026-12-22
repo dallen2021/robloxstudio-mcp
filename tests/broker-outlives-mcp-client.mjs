@@ -229,12 +229,18 @@ async function posixScenarios() {
     assert.equal((await health(port))?.broker?.pid, owner.broker.pid);
     await closeLikeMcpHost(second);
 
-    // 6. SIGTERM still shuts the server down, through the stdio relay.
+    // 6. A host that signals the relay without closing stdin first leaves the
+    // broker to whoever still uses it, instead of freeing the port for any
+    // older server that waits for it.
     next.child.kill('SIGTERM');
     const { code } = await next.exited;
     assert.equal(code, 0, `SIGTERM exits cleanly:\n${next.stderr()}`);
-    await waitFor(async () => !alive(owner.broker.pid) && !(await portAccepts(port)), 'SIGTERM to free the port', 5_000);
-    console.log('SIGTERM shuts an attached server down');
+    await delay(500);
+    const kept = await health(port);
+    assert.equal(kept?.broker?.pid, owner.broker.pid, 'the same broker still owns the port after SIGTERM');
+    assert.equal(kept.broker.mcpClient, 'detached');
+    await waitFor(async () => !alive(owner.broker.pid) && !(await portAccepts(port)), 'the unused broker to exit', IDLE_EXIT_MS + 5_000);
+    console.log('SIGTERM on the relay detaches the broker; it exits once unused');
   }
 
   {

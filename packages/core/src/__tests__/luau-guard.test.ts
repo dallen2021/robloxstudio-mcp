@@ -624,7 +624,7 @@ print(serde.encode("json", res))
 
     luneTest('post-return callbacks have no cumulative budget: repeated small callbacks survive well past maxRunSeconds', () => {
       // Root chunk returns a Heartbeat-style callback and spawns a background
-      // yielding loop; both run well past the 0.06s cumulative root budget.
+      // yielding loop; both run well past the 0.1s cumulative root budget.
       const code = [
         'local spawnTicks = 0',
         'local spawnDone = false',
@@ -652,9 +652,11 @@ print(serde.encode("json", res))
       expect(inst.ok).toBe(true);
       if (!inst.ok) return;
       const wrapped = execMod.buildWrapper(inst.code, undefined, {
-        maxRunSeconds: 0.06,
+        maxRunSeconds: 0.1,
         sliceSeconds: 0.03,
-        maxUnyieldableSeconds: 0.06,
+        // Per callback, in real time: roomy, so a busy machine that pauses one
+        // 8 ms callback does not trip it. The budget under test is maxRunSeconds.
+        maxUnyieldableSeconds: 1,
       });
 
       const driver = `
@@ -674,13 +676,13 @@ local fn = luau.load(${JSON.stringify(wrapped)}, { debugName = 'Workspace.__MCPE
 local res = fn()
 assert(res.ok == true, "root chunk should succeed")
 local api = res.value
--- Call onHeartbeat 20 times after return (~0.16s cumulative CPU > 0.06s budget).
+-- Call onHeartbeat 20 times after return (~0.16s cumulative CPU > 0.1s budget).
 for i = 1, 20 do
   local ok, val = pcall(api.onHeartbeat)
   assert(ok, "heartbeat #" .. tostring(i) .. " failed: " .. tostring(val))
   task.wait(0.005)
 end
--- Wait for the spawned loop (~0.144s cumulative CPU > 0.06s budget) to finish.
+-- Wait for the spawned loop (~0.144s cumulative CPU > 0.1s budget) to finish.
 local deadline = os.clock() + 3
 while os.clock() < deadline do
   local _, done = api.status()

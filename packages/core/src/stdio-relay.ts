@@ -6,7 +6,8 @@ import { constants } from 'node:os';
  * Removed from the server's environment before anything else reads it.
  */
 const RELAYED_ENV = 'ROBLOX_STUDIO_BROKER_RELAYED';
-const FORWARDED_SIGNALS = ['SIGTERM', 'SIGINT', 'SIGHUP', 'SIGUSR2'] as const;
+/** How MCP hosts stop a server; the relay treats them like the end of its input. */
+const STOP_SIGNALS = ['SIGTERM', 'SIGINT', 'SIGHUP'] as const;
 /** Longest the relay waits for the server to read end-of-input before exiting. */
 const RELAY_EXIT_GRACE_MS = 250;
 
@@ -23,10 +24,12 @@ export function runningBehindStdioRelay(): boolean {
  *
  * Stdio MCP hosts stop a server by closing its stdin and then killing the
  * process, and some (omp) also SIGKILL its whole process group. The relay is
- * what they kill: it passes stdin, stdout and stderr through, forwards
- * termination signals while the client is attached, and exits as soon as stdin
- * ends. The server it started sees end-of-input and keeps its broker running
- * for as long as Studio, Carbon or HTTP clients use it (see BrokerLifetime).
+ * what they kill: it passes stdin, stdout and stderr through, and exits as soon
+ * as stdin ends or a termination signal arrives. The server it started then sees
+ * end-of-input and keeps its broker running for as long as Studio, other MCP
+ * servers, Carbon or HTTP clients use it (see BrokerLifetime). Forwarding the
+ * signal instead would free the port at once, and an older server still waiting
+ * for it could take it and refuse the Studio plugin.
  *
  * Returns true when this process became the relay; the caller must not start
  * a server then. Returns false in the server process itself, on Windows, and
@@ -54,12 +57,12 @@ export function startStdioRelayIfNeeded(env: NodeJS.ProcessEnv = process.env): b
   child.stderr.pipe(process.stderr);
 
   let inputEnded = false;
-  const forwardSignal = (signal: NodeJS.Signals) => {
-    if (!inputEnded && child.exitCode === null && child.signalCode === null) child.kill(signal);
-  };
-  for (const signal of FORWARDED_SIGNALS) process.on(signal, forwardSignal);
+  process.on('SIGUSR2', () => {
+    if (!inputEnded && child.exitCode === null && child.signalCode === null) child.kill('SIGUSR2');
+  });
 
-  // End of input is the client letting go: hand it on and leave the server be.
+  // End of input or a stop signal is the client letting go: end the server's
+  // input and leave the server be.
   const releaseServer = () => {
     if (inputEnded) return;
     inputEnded = true;
@@ -70,6 +73,7 @@ export function startStdioRelayIfNeeded(env: NodeJS.ProcessEnv = process.env): b
   };
   process.stdin.on('end', releaseServer);
   process.stdin.on('close', releaseServer);
+  for (const signal of STOP_SIGNALS) process.on(signal, releaseServer);
   process.stdin.pipe(child.stdin, { end: false });
 
   child.once('error', (error) => {
