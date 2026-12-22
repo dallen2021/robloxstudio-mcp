@@ -275,11 +275,27 @@ export class PlacePinGuard {
           .filter((rejection) => this.acceptsPlace(rejection.placeName, rejection.placeId))
           .map(formatRejection)
       : [];
+    const connected = bridge.getConnectedInstances();
+    const instances = connected.filter((instance) => scope.instanceIds.has(instance.id));
     return {
-      instances: bridge.getConnectedInstances().filter((instance) => scope.instanceIds.has(instance.id)),
+      instances,
       multiplayerGroups: bridge.getConnectedMultiplayerGroups().filter((group) => scope.groupIds.has(group.id)),
       ...(rejectedInstances.length > 0 ? { rejectedInstances } : {}),
       pin: this.describe(),
+      ...(instances.length === 0 && rejectedInstances.length === 0 ? { hint: this.emptyListHint(connected.length) } : {}),
     };
+  }
+
+  /**
+   * Says why the list is empty. Without it, agents read an unpinned session's
+   * empty list as a broken connection and gave up on this server.
+   */
+  private emptyListHint(connectedCount: number): string {
+    const open = connectedCount === 0
+      ? 'No Studio is connected right now; one connects by itself a few seconds after its place opens.'
+      : `The server works: ${connectedCount} Studio ${connectedCount === 1 ? 'place is' : 'places are'} connected.`;
+    return this.state.kind === 'pinned'
+      ? `${open} None matches this pin (${this.state.keys.join(', ')}). Check the place file name, or call pin_place again.`
+      : `${open} The list stays empty until you call pin_place with your place, for example places=["MyPlace.rbxl"].`;
   }
 }

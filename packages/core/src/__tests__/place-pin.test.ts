@@ -298,6 +298,30 @@ describe('upload_asset assetPrivacy (dallen fork)', () => {
   });
 });
 
+describe('get_connected_instances says why the list is empty (dallen fork)', () => {
+  test('unpinned: says the server works and to call pin_place, without naming other places', () => {
+    const listed = guard({ ROBLOX_STUDIO_REQUIRE_PIN: '1' }).filterConnectedInstances(topology());
+    expect(listed.instances).toEqual([]);
+    expect(listed.hint).toMatch(/server works: 2 Studio places are connected.*until you call pin_place/);
+    expect(listed.hint).not.toMatch(/OneMoreFloor|UITemplates/);
+  });
+
+  test('pinned to a place that is not open: names the pin', () => {
+    const listed = guard({ ROBLOX_STUDIO_PLACE: 'Missing.rbxl' }).filterConnectedInstances(topology());
+    expect(listed.hint).toMatch(/None matches this pin \(Missing\.rbxl\)/);
+  });
+
+  test('no Studio open: says so', () => {
+    const listed = guard({ ROBLOX_STUDIO_REQUIRE_PIN: '1' }).filterConnectedInstances(new BridgeService());
+    expect(listed.hint).toMatch(/No Studio is connected right now/);
+  });
+
+  test('no hint once a pinned place is listed', () => {
+    const listed = guard({ ROBLOX_STUDIO_PLACE: 'OneMoreFloor*' }).filterConnectedInstances(topology());
+    expect(listed).not.toHaveProperty('hint');
+  });
+});
+
 describe('get_connected_instances rejectedInstances filtering (dallen fork)', () => {
   test('only surfaces version rejections for pinned places', () => {
     const bridge = new BridgeService();

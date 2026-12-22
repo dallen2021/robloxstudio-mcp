@@ -221,6 +221,8 @@ export class RobloxStudioMCPServer {
           // its pinned places. See place-pin.ts.
           if (name === 'pin_place') {
             this.pinGuard.setPin(args.places);
+            // The pin is set either way; without a fresh list the reply could call an open place missing.
+            await this.bridge.refreshTopologyForRouting(invocation.signal)?.catch(() => undefined);
             return pinGuardResult(this.pinGuard.describe(), this.pinGuard.filterConnectedInstances(this.bridge));
           }
           if (name === 'get_connected_instances' && this.pinGuard.pinState.kind !== 'open') {
