@@ -93,10 +93,18 @@ After it passes:
 
 1. Check the patch list below by hand, then `git diff upstream/<tag>` should show only our patch (about 25 files).
 2. `git push -u origin sync/upstream-<tag>`, then fast-forward `daniel/main` to it and push.
-3. Deploying is separate, and changes the server every agent runs: in the live checkout, `git pull`, `npm ci --ignore-scripts`, `npm run build`, `npm run build:plugin:artifact`, back up and reinstall the plugin (see [Build and install](#build-and-install)), then restart Studio processes and agent sessions together. A server and plugin from different builds refuse to connect.
+3. Deploying is separate, and changes the server every agent runs. Only the owner of port 58741 compares versions with the Studio plugin, so running sessions keep working through a newer owner and nobody has to restart:
+   1. Back up `packages/*/dist`, `studio-plugin/MCPPlugin.rbxmx` and `~/Documents/Roblox/Plugins`. Copy the verified build (`dist` folders, the package's `package.json`, the plugin) into a staged folder under `tmp/` and start one server from there with `ROBLOX_STUDIO_PROXY_PROMOTION_INTERVAL_MS=25`, so it gets the port before other sessions ask.
+   2. Let it ask for the port only while no Studio is open: a Studio with the old plugin is refused once the new server owns the port. It gets the port when the owner's session has ended; never stop a live session's server. Pause the waiting server with SIGSTOP until then.
+   3. As soon as it owns the port, copy the staged plugin and `dist` folders into place and `git pull` the live checkout. A server is one bundled file read at start, so replacing it does not disturb running sessions.
+   4. Check with a scratch place through the new build and through the backed-up old one, close the test clients, and check 12 s later that the new build still owns the port. If anything fails, stop the new server and restore the backups.
+
+   From 3.7.0-dallen.2 a server never hands the port to an older build, so old sessions cannot take it back. It stays up while any session uses it; keep its staged folder until then.
 
 Patch checklist after each merge: `invoke` in `server.ts` still calls `pinGuard.check`; any new Studio tool has `instance_id` in its schema (the `tool-schema` test enforces this, and `place-pin.test.ts` then covers it); `plugin-installer.ts` still has no download path; `Communication.ts` `checkForUpdates` is still a no-op; `/health` still redacts; the catalog budgets in `mcp-runtime.test.ts` stay upstream's plus about 2,100 characters for our tools and `execute_luau` `timeout_s`.
 
 Known conflict spots: the four `package.json` versions and `package-lock.json` (handled by the script), the catalog counts and budgets in `mcp-runtime.test.ts`, and the imports in `mcp-runtime.ts`.
+
+Deployed `3.7.0-dallen.2` on 2026-12-22 at 09:35 UTC (runaway-script guard, background multiplayer windows, port never goes to an older build; Clearboard q_9e40cd65595b401a), live-checked through both the new and the old server. Rollback: dist and plugin backup `tmp/pre-3.7.0-dallen.2-20261222T093058Z`, plugins folder `~/Documents/Roblox/plugin-backups/Plugins-20261222T093058Z`. The first owner runs from `tmp/staged-3.7.0-dallen.2-20261222T093058Z`. Sessions started before then keep the old multiplayer window behaviour until they restart.
 
 Deployed `3.7.0-dallen.1` on 2026-12-14 at 18:09 UTC (server build + `MCPPlugin.rbxmx` in `~/Documents/Roblox/Plugins`; rollback: dist backup `tmp/pre-3.7.0-20261214T180936Z`, plugin backup `~/Documents/Roblox/plugin-backups/Plugins-20261214T180936Z`) and live-checked with a scratch place (`pin_place`, `get_project_structure`, `execute_luau`). Studios opened before then keep the 3.6.0 plugin and are rejected until reopened.
