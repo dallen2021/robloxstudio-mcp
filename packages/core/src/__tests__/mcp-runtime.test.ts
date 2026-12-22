@@ -316,7 +316,7 @@ describe('MCP v2 tool runtime', () => {
     // 53,257 adds playtest ready_timeout_s and notes that start's timeout
     // aliases it (257 characters); 53,552 adds capture_screenshot frames,
     // interval_ms and grid (295 characters).
-    expect(serialized.length).toBeLessThanOrEqual(55_552); // dallen fork: upstream 53,552 + 2,000 for our tools
+    expect(serialized.length).toBeLessThanOrEqual(55_652); // dallen fork: upstream 53,552 + 2,100 for our tools and execute_luau timeout_s
     expect(catalog.filter((tool) => tool.outputSchema)).toHaveLength(53); // dallen fork: upstream 50 + 3
     expect(catalog.every((tool) => tool.description.length <= 120)).toBe(true);
     expect(inspectorCatalog).toHaveLength(29); // dallen fork: upstream 26 + 3

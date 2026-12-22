@@ -1,3 +1,9 @@
+import {
+  startMacosPlaytestBackgroundGuard,
+  type MacosBackgroundAdapter,
+  type MacosBackgroundGuardHandle,
+  type MacosBackgroundGuardReport,
+} from '../macos-playtest-background.js';
 import { readRbxmInput } from '../rbxm-input.js';
 import { StudioHttpClient } from './studio-client.js';
 import { BridgeService, isValidOperationId, MAX_OPERATION_ID_LENGTH, MAX_OPERATION_WAIT_MS, MultiplayerGroupInUseError, RequestFailure, RoutingFailure, StudioOperationError } from '../bridge-service.js';
@@ -1564,6 +1570,7 @@ export class RobloxStudioTools {
   private openCloudClient: OpenCloudClient;
   private cookieClient: RobloxCookieClient;
   private instanceManager: StudioInstanceManager;
+  private macosBackgroundAdapter?: MacosBackgroundAdapter;
   private managedConnectionAssociations: Promise<void> = Promise.resolve();
   private unsubscribePeerRegistered: () => void;
   private hostWindowCapture: HostWindowCaptureFn = captureStudioWindow;
@@ -2887,11 +2894,20 @@ export class RobloxStudioTools {
     };
   }
 
-  async executeLuau(code: string, target?: string, instance_id?: string, operation_id?: string) {
+  async executeLuau(code: string, target?: string, instance_id?: string, operation_id?: string, timeout_s?: number) {
     if (!code) {
       throw new Error('Code is required for execute_luau');
     }
-    const response = await this._callSingle('/api/execute-luau', { code }, { requested: target, fallback: 'edit', accepts: anyRole }, instance_id, undefined, undefined, operation_id);
+    const payload: Record<string, unknown> = { code };
+    let bridgeTimeoutMs: number | undefined;
+    if (timeout_s !== undefined) {
+      if (typeof timeout_s !== 'number' || !Number.isFinite(timeout_s) || timeout_s <= 0 || timeout_s > 300) {
+        throw new Error('execute_luau timeout_s must be a number above 0 and at most 300');
+      }
+      payload.timeout_s = timeout_s;
+      bridgeTimeoutMs = Math.max(30_000, Math.ceil(timeout_s * 1000) + 10_000);
+    }
+    const response = await this._callSingle('/api/execute-luau', payload, { requested: target, fallback: 'edit', accepts: anyRole }, instance_id, bridgeTimeoutMs, undefined, operation_id);
     return {
       content: [
         {
@@ -4959,6 +4975,47 @@ export class RobloxStudioTools {
     return this.instanceManager.listPlaytestProcesses(edit);
   }
 
+  private async _startMacosPlaytestBackgroundGuard(
+    scopeInstanceId: string,
+    readyTimeoutSec: number,
+  ): Promise<MacosBackgroundGuardHandle> {
+    const edit = this._editInstanceForScope(scopeInstanceId);
+    if (!edit) {
+      return { async stop() { return { status: 'skipped', reason: 'edit_peer_not_connected' }; } };
+    }
+    return startMacosPlaytestBackgroundGuard({
+      instance: {
+        instanceId: edit.instanceId,
+        placeName: edit.placeName,
+        dataModelName: edit.dataModelName,
+        placeId: edit.placeId,
+      },
+      getManagedPid: () => this.instanceManager.getManagedProcessId(edit.instanceId),
+      readyTimeoutMs: Math.max(1_000, Math.ceil(readyTimeoutSec * 1000)),
+      adapter: this.macosBackgroundAdapter,
+    });
+  }
+
+  private _formatBackgroundHiding(report: MacosBackgroundGuardReport | undefined): Record<string, unknown> | undefined {
+    if (!report) return undefined;
+    if (report.status === 'active') {
+      return {
+        applied: true,
+        hiddenProcesses: report.hiddenPids?.length ?? 0,
+        focusRestored: report.focusRestored ?? 0,
+        userSwitchedApp: Boolean(report.userSwitchedApp),
+      };
+    }
+    if (report.status === 'accessibility_missing' || report.status === 'error') {
+      return {
+        applied: false,
+        reason: report.reason,
+        message: report.message,
+      };
+    }
+    return undefined;
+  }
+
   /**
    * Closes every test window (Server and clients) of the edit Studio behind
    * `instanceId`, whether or not its plugin ever connected. Windows still get
@@ -5195,6 +5252,9 @@ export class RobloxStudioTools {
         : typeof body.testId === 'string'
           ? body.testId
           : undefined;
+      const backgroundHiding = body.backgroundHiding !== undefined && typeof body.backgroundHiding === 'object'
+        ? body.backgroundHiding
+        : undefined;
       return this._textResult(launched ? {
         success: true,
         action,
@@ -5204,6 +5264,7 @@ export class RobloxStudioTools {
         targets: body.targets,
         playerCount: typeof state.playerCount === 'number' ? state.playerCount : undefined,
         elapsedMs: body.elapsedMs,
+        ...(backgroundHiding !== undefined ? { backgroundHiding } : {}),
       } : {
         success: false,
         action,
@@ -5225,6 +5286,7 @@ export class RobloxStudioTools {
         teardownError: typeof body.teardownError === 'string' ? body.teardownError : undefined,
         testWindows: typeof body.testWindows === 'number' ? body.testWindows : undefined,
         editPhase: typeof body.editPhase === 'string' ? body.editPhase : undefined,
+        ...(backgroundHiding !== undefined ? { backgroundHiding } : {}),
       });
     }
 
@@ -5235,12 +5297,16 @@ export class RobloxStudioTools {
         ? { ...stateValue }
         : {};
       const success = body.success === true && body.ready === true;
+      const backgroundHiding = body.backgroundHiding !== undefined && typeof body.backgroundHiding === 'object'
+        ? body.backgroundHiding
+        : undefined;
       return this._textResult(success ? {
         success: true,
         action,
         message: 'Players added.',
         roles: Array.isArray(body.roles) ? body.roles : undefined,
         playerCount: typeof state.playerCount === 'number' ? state.playerCount : undefined,
+        ...(backgroundHiding !== undefined ? { backgroundHiding } : {}),
       } : {
         success: false,
         action,
@@ -5249,6 +5315,7 @@ export class RobloxStudioTools {
           ? 'Players did not finish joining before timeout.'
           : body.message ?? 'Players were not added.',
         roles: Array.isArray(body.roles) ? body.roles : undefined,
+        ...(backgroundHiding !== undefined ? { backgroundHiding } : {}),
       });
     }
 
@@ -5348,23 +5415,35 @@ export class RobloxStudioTools {
       });
     }
 
+    const readyTimeoutS = timeout ?? DEFAULT_PLAYTEST_READY_TIMEOUT_S;
+    const backgroundGuard = await this._startMacosPlaytestBackgroundGuard(editTarget.instanceId, readyTimeoutS);
+    let backgroundReport: MacosBackgroundGuardReport | undefined;
+
     const startedAt = Date.now();
-    const response = await this._requestPeer(
-      '/api/multiplayer-test-start',
-      { numPlayers, testArgs: testArgs ?? {} },
-      editTarget.targetPeerId,
-    );
+    let response: StudioToolResponse;
+    try {
+      response = await this._requestPeer(
+        '/api/multiplayer-test-start',
+        { numPlayers, testArgs: testArgs ?? {} },
+        editTarget.targetPeerId,
+      );
+    } catch (error) {
+      await backgroundGuard.stop();
+      throw error;
+    }
     const groupId = typeof response?.testId === 'string' ? response.testId : undefined;
     if (response?.error || response?.success !== true || groupId === undefined) {
+      backgroundReport = await backgroundGuard.stop();
       if (groupId !== undefined) await this.bridge.removeMultiplayerGroupEverywhere(groupId);
+      const backgroundHiding = this._formatBackgroundHiding(backgroundReport);
       return this._textResult({
         ...response,
         error: response?.error ?? 'Multiplayer start did not return a testId.',
+        ...(backgroundHiding !== undefined ? { backgroundHiding } : {}),
       });
     }
 
     await this.bridge.createMultiplayerGroupEverywhere(groupId, editTarget.instanceId);
-    const readyTimeoutS = timeout ?? DEFAULT_PLAYTEST_READY_TIMEOUT_S;
     let wait: MultiplayerStartWait;
     let readiness: RuntimeEvalReadiness | undefined;
     try {
@@ -5373,10 +5452,14 @@ export class RobloxStudioTools {
         ? await this._waitForRuntimeEval(editTarget.instanceId, startedAt + readyTimeoutS * 1000, signal)
         : undefined;
     } catch (error) {
+      await backgroundGuard.stop();
       // A cancelled start leaves nobody to end the playtest it began.
       await this._teardownFailedStart(editTarget.instanceId, groupId);
       throw error;
+    } finally {
+      backgroundReport = await backgroundGuard.stop();
     }
+    const backgroundHiding = this._formatBackgroundHiding(backgroundReport);
     const launched = wait.ok;
     // Peers that never all registered leave a playtest nobody is told is
     // running; end it and close its windows, including ones still opening.
@@ -5436,6 +5519,7 @@ export class RobloxStudioTools {
           studioError: startFailure?.studioError,
           recoveryHint: startFailure?.recoveryHint ?? evalFailure?.recoveryHint,
           ...startTeardown,
+          ...(backgroundHiding !== undefined ? { backgroundHiding } : {}),
           elapsedMs: Date.now() - startedAt,
           startedAt,
         }),
@@ -5493,19 +5577,30 @@ export class RobloxStudioTools {
     );
     const scopeInstanceId = group?.controllerInstanceId ?? serverTarget.instanceId;
     const before = this._clientRolesForScope(scopeInstanceId).length;
-    const response = await this._requestPeer(
-      '/api/multiplayer-test-add-players',
-      { numPlayers, timeout: timeout ?? 10 },
-      serverTarget.targetPeerId,
-    );
-    if (response?.error) {
-      return { content: [{ type: 'text', text: JSON.stringify(response) }] };
+    const backgroundGuard = await this._startMacosPlaytestBackgroundGuard(scopeInstanceId, timeout ?? 30);
+    let backgroundReport: MacosBackgroundGuardReport | undefined;
+    let response: StudioToolResponse;
+    let wait: { ok: boolean; roles: string[]; timedOut: boolean; extraClients?: boolean; clientCount: number };
+    try {
+      response = await this._requestPeer(
+        '/api/multiplayer-test-add-players',
+        { numPlayers, timeout: timeout ?? 10 },
+        serverTarget.targetPeerId,
+      );
+      if (response?.error) {
+        backgroundReport = await backgroundGuard.stop();
+        const backgroundHiding = this._formatBackgroundHiding(backgroundReport);
+        return { content: [{ type: 'text', text: JSON.stringify({ ...response, ...(backgroundHiding !== undefined ? { backgroundHiding } : {}) }) }] };
+      }
+      wait = await this._waitForExactClientCount(
+        scopeInstanceId,
+        before + numPlayers,
+        timeout ?? 30,
+      );
+    } finally {
+      backgroundReport = await backgroundGuard.stop();
     }
-    const wait = await this._waitForExactClientCount(
-      scopeInstanceId,
-      before + numPlayers,
-      timeout ?? 30,
-    );
+    const backgroundHiding = this._formatBackgroundHiding(backgroundReport);
     const state = await this._buildMultiplayerState(scopeInstanceId);
     return {
       content: [{
@@ -5517,6 +5612,7 @@ export class RobloxStudioTools {
           wait,
           roles: wait.roles,
           state,
+          ...(backgroundHiding !== undefined ? { backgroundHiding } : {}),
         }),
       }],
     };

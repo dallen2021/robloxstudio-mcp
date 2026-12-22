@@ -1815,6 +1815,18 @@ export class StudioInstanceManager {
     );
   }
 
+  /** Returns the recorded native PID for a live managed instance, if known. */
+  async getManagedProcessId(instanceId: string): Promise<number | undefined> {
+    const record = this.managedByInstanceId.get(instanceId) ?? await (async () => {
+      const registryRecord = await this.registry.findAnyByInstanceId(instanceId);
+      return registryRecord ? this.fromRegistryRecord(registryRecord) : undefined;
+    })();
+    if (record && record.closedAt === undefined && record.nativeProcessId !== undefined) {
+      return record.nativeProcessId;
+    }
+    return undefined;
+  }
+
   async authorizeByLaunchId(launchId: string): Promise<ManagedStudioInstance> {
     const record = this.peekByLaunchId(launchId);
     if (!record)

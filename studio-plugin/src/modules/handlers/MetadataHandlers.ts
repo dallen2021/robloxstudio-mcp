@@ -281,11 +281,12 @@ function focusViewport(requestData: Record<string, unknown>) {
 function executeLuau(requestData: Record<string, unknown>) {
 	const code = requestData.code as string;
 	if (!code || code === "") return { error: "Code is required" };
+	const timeoutSeconds = typeIs(requestData.timeout_s, "number") ? (requestData.timeout_s as number) : undefined;
 	// All wrapping, print/warn capture, loadstring fallback, JSON-encoding
 	// of table returns, and parse-error recovery live in LuauExec so the
 	// edit/server (this handler) and the play-client (ClientBroker) take
 	// the same code path and produce identical output shapes.
-	return LuauExec.execute(code);
+	return LuauExec.execute(code, timeoutSeconds !== undefined ? { maxRunSeconds: timeoutSeconds } : undefined);
 }
 
 export = {

@@ -271,7 +271,7 @@ export const TOOL_HANDLERS: Record<string, ToolHandler> = {
   },
   get_attributes: (tools, body) => tools.getAttributes(body.instancePath, body.instance_id),
   selection: (tools, body) => tools.selection(body.action, body, body.instance_id),
-  execute_luau: (tools, body) => tools.executeLuau(body.code, body.target, body.instance_id, body.operation_id),
+  execute_luau: (tools, body) => tools.executeLuau(body.code, body.target, body.instance_id, body.operation_id, body.timeout_s),
   eval_server_runtime: (tools, body, context) => tools.evalServerRuntime(body.code, body.instance_id, body.operation_id, {
     wait_until: body.wait_until,
     timeout_s: body.timeout_s,

@@ -425,6 +425,12 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
         instance_id: {
           type: 'string',
           description: 'Studio process ID when ambiguous.'
+        },
+        timeout_s: {
+          type: 'number',
+          exclusiveMinimum: 0,
+          maximum: 300,
+          description: 'CPU limit in seconds; default 20.'
         }
       },
       required: ['code']

@@ -196,11 +196,12 @@ function handleExecuteLuau(data: Record<string, unknown> | undefined) {
 	if (typeIs(code, "string") === false || code === "") {
 		return { success: false, error: "code is required" };
 	}
+	const timeoutSeconds = data && typeIs(data.timeout_s, "number") ? (data.timeout_s as number) : undefined;
 	// Shared with edit/server (MetadataHandlers.executeLuau). Adds the IIFE
 	// wrapper (so `print("hi")` with no return doesn't fail the
 	// ModuleScript's "must return one value" rule) and JSON-encodes table
 	// returns instead of yielding "table: 0xaddr".
-	return LuauExec.execute(code as string);
+	return LuauExec.execute(code as string, timeoutSeconds !== undefined ? { maxRunSeconds: timeoutSeconds } : undefined);
 }
 
 function handleGetRuntimeLogs(data: Record<string, unknown> | undefined): unknown {

@@ -123,6 +123,43 @@ running; close those windows in Studio. Set
 `ROBLOX_STUDIO_TEST_WINDOW_CLEANUP=off` to never list or close test windows by
 process.
 
+### Background multiplayer windows on macOS
+
+On macOS, if the edit Studio is hidden or not frontmost when
+`multiplayer_playtest` `action="start"` (or `add_players`) runs, the server
+remembers the current frontmost app and watches for newly spawned test processes
+by parentage from that edit Studio (Server as its child, clients as children of
+the Server — never by app name, so other open Studios are left alone). As each
+test process appears or activates, it is hidden with public macOS APIs
+(`NSRunningApplication` / `System Events`), and focus is returned to the
+remembered app only if a test Studio started by this call took it — never if the
+user switched apps themselves. If macOS Accessibility permission is missing, the
+playtest still starts and the result reports `backgroundHiding.applied: false`
+with the reason. Set `ROBLOX_STUDIO_BACKGROUND_PLAYTEST=off` (or `0` / `false`)
+to disable this behavior. Windows and Linux are unchanged.
+
+## `execute_luau` runaway guard
+
+Code run through `execute_luau` (edit, server, and play-client peers) is
+instrumented at the start of every loop body and runtime function body without
+adding lines, so user-relative line numbers and normal outputs stay unchanged:
+
+- **Cooperative yielding**: once continuous CPU time reaches `0.2 s` on the root
+  yieldable thread, the guard yields one frame (`task.wait()`) so Studio stays
+  responsive. Normal scripts finishing within `0.2 s` do not yield.
+- **CPU running-time limit**: defaults to `20 s` of active running time
+  (configurable per call via `timeout_s`, up to `300 s`), excluding time spent
+  yielding in `task.wait` or async engine calls. Once tripped, user `pcall` /
+  `xpcall` cannot swallow the abort.
+- **Non-yieldable limit**: inside `table.sort` comparators, non-yieldable
+  metamethods, or user-created coroutines where yielding is unsafe or disallowed,
+  the guard never yields and aborts at `4 s` (or `timeout_s` if smaller), well
+  before Studio's default 10 s script-timeout dialog.
+- **Fallback and limits**: if instrumentation fails or rewritten code fails to
+  compile while the original compiles, the original runs unchanged with a
+  `guardWarning` in the result. Code inside `require()`d `ModuleScript`s and
+  single long blocking engine calls are not instrumented.
+
 ## Version compatibility
 
 The Studio plugin and MCP server must have the same version. `/ready` rejects a
@@ -404,6 +441,7 @@ capture works (see [Host window capture](#host-window-capture)).
 | `ROBLOX_STUDIO_ALLOWED_ORIGINS` | None | Comma-separated browser origins allowed to call the HTTP API cross-origin. |
 | `ROBLOX_STUDIO_HOST_CAPTURE` | Unset | Set to `0`, `false`, or `off` to disable the host window capture fallback for `capture_screenshot` and `capture_video`. |
 | `ROBLOX_STUDIO_TEST_WINDOW_CLEANUP` | Unset | Set to `0`, `false`, or `off` to stop `multiplayer_playtest` and `manage_instance` `close` from finding and closing multiplayer test windows by process. See [Multiplayer test windows](#multiplayer-test-windows). |
+| `ROBLOX_STUDIO_BACKGROUND_PLAYTEST` | Unset | macOS only: set to `0`, `false`, or `off` to disable hiding newly spawned multiplayer test windows and restoring focus when the edit Studio was hidden or not frontmost. See [Background multiplayer windows on macOS](#background-multiplayer-windows-on-macos). |
 | `ROBLOX_STUDIO_FFMPEG` | `ffmpeg` on `PATH` | FFmpeg executable used by `capture_video` (8.0+ on Windows, 5.1+ with `x11grab` on native Linux). See [Video recording](#video-recording). |
 | `ROBLOX_OPEN_CLOUD_API_KEY` | None | Roblox Open Cloud key used by features such as audio preview, place version access, monetization, and experience settings. Required permissions depend on the tool. |
 | `MCP_PLUGINS_DIR` | Platform Studio Plugins folder | Override the destination used by plugin installation. |
