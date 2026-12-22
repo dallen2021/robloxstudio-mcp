@@ -5054,6 +5054,13 @@ export class RobloxStudioTools {
         message: report.message,
       };
     }
+    if (report.status === 'skipped') {
+      return {
+        applied: false,
+        reason: report.reason,
+        message: 'Multiplayer test windows were not hidden: the edit Studio process for this place could not be identified.',
+      };
+    }
     return undefined;
   }
 

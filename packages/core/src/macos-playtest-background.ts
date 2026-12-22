@@ -215,7 +215,7 @@ export function findMacosEditStudioPid(
   });
   if (cmdMatches.length === 1) return cmdMatches[0].pid;
 
-  // 2. Match by Accessibility window title (covers places opened via `open -a` AppleEvent).
+  // 2. Match by window title (covers places opened via `open -a` AppleEvent).
   if (names.length > 0) {
     const titleMatches = candidates.filter((proc) => {
       const titles = windowTitlesByPid.get(proc.pid) ?? [];
@@ -357,6 +357,7 @@ const MACOS_PREFLIGHT_JXA = String.raw`
 ObjC.import("AppKit");
 ObjC.import("Foundation");
 ObjC.import("ApplicationServices");
+ObjC.import("CoreGraphics");
 
 const env = $.NSProcessInfo.processInfo.environment;
 function isObjcNil(v) {
@@ -376,6 +377,22 @@ const rawPids = getEnv("MCP_BG_CANDIDATE_PIDS");
 const pids = rawPids ? rawPids.split(",").map((s) => Number(s)).filter((n) => Number.isFinite(n) && n > 0) : [];
 
 const apps = {};
+// Accessibility only lists windows on the current Space, and a background Studio
+// usually sits on another one. The window server lists every Space (titles need
+// Screen Recording permission); Accessibility stays as the fallback.
+const cgTitles = {};
+if (queryWindows && pids.length > 0) {
+  try {
+    const list = ObjC.deepUnwrap(ObjC.castRefToObject(
+      $.CGWindowListCopyWindowInfo($.kCGWindowListOptionAll, $.kCGNullWindowID),
+    ));
+    for (const w of list) {
+      if (!w.kCGWindowName) continue;
+      const key = String(w.kCGWindowOwnerPID);
+      (cgTitles[key] = cgTitles[key] || []).push(String(w.kCGWindowName));
+    }
+  } catch (e) {}
+}
 let se = null;
 if (axTrusted && queryWindows && pids.length > 0) {
   try { se = Application("System Events"); } catch (e) { se = null; }
@@ -384,8 +401,8 @@ if (axTrusted && queryWindows && pids.length > 0) {
 for (const pid of pids) {
   const app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(pid);
   if (isObjcNil(app) || app.isTerminated) continue;
-  let windows = [];
-  if (se) {
+  let windows = cgTitles[String(pid)] || [];
+  if (se && windows.length === 0) {
     try {
       const procs = se.processes.whose({ unixId: pid })();
       if (procs.length > 0) {
@@ -828,20 +845,19 @@ export async function startMacosPlaytestBackgroundGuard(options: {
     const preflight = await adapter.preflight(candidatePids, needWindowTitles);
 
     if (editPid === undefined) {
-      if (!preflight.axTrusted) {
-        return noopHandle({
-          status: 'accessibility_missing',
-          reason: 'accessibility_permission_missing',
-          message: ACCESSIBILITY_MISSING_MESSAGE,
-        });
-      }
       const titlesByPid = new Map<number, string[]>();
       for (const [pidStr, state] of Object.entries(preflight.apps)) {
         titlesByPid.set(Number(pidStr), state.windows ?? []);
       }
       editPid = findMacosEditStudioPid(options.instance, processes, titlesByPid, managedPid);
       if (editPid === undefined) {
-        return noopHandle({ status: 'skipped', reason: 'edit_process_not_found' });
+        return noopHandle(preflight.axTrusted
+          ? { status: 'skipped', reason: 'edit_process_not_found' }
+          : {
+            status: 'accessibility_missing',
+            reason: 'accessibility_permission_missing',
+            message: ACCESSIBILITY_MISSING_MESSAGE,
+          });
       }
     }
 
