@@ -1,4 +1,4 @@
-import { BrokerLifetime, brokerIdleExitMsFromEnv, DEFAULT_BROKER_IDLE_EXIT_MS } from '../broker-lifetime.js';
+import { BrokerLifetime, brokerIdleExitMsFromEnv, DEFAULT_BROKER_IDLE_EXIT_MS, isOlderVersion } from '../broker-lifetime.js';
 import type { BrokerUsage } from '../broker-lifetime.js';
 
 const UNUSED: BrokerUsage = {
@@ -114,6 +114,19 @@ describe('BrokerLifetime', () => {
     use({});
     expect(lifetime.requestYield()).toEqual({ yielding: true, drainMs: 500 });
     expect(lifetime.evaluate()).toBe('exit-yield');
+  });
+
+  test('never hands the port to an older build, or to one that does not say its version', () => {
+    const lifetime = new BrokerLifetime({
+      idleExitMs: 1_000, drainMs: 500, now: () => 0, version: '3.7.0-dallen.2',
+      usage: () => ({ studioPeers: 0, playtestPeers: 0, pendingBridgeRequests: 0, runningToolJobs: 0, retainedLaunches: 0 }),
+    });
+    lifetime.detach();
+    for (const asker of [undefined, '', '3.7.0', '3.6.9-dallen.9', '3.7.0-dallen.1']) {
+      expect(lifetime.requestYield(asker)).toEqual({ yielding: false, reason: 'older_version' });
+    }
+    expect(lifetime.requestYield('3.7.0-dallen.2')).toEqual({ yielding: true, drainMs: 500 });
+    for (const newer of ['3.7.0-dallen.10', '3.7.1', '3.10.0']) expect(isOlderVersion(newer, '3.7.0-dallen.2')).toBe(false);
   });
 
   test('a detached broker with a long in-flight request refuses the port until it ends', () => {

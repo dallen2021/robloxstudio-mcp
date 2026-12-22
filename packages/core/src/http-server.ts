@@ -15,7 +15,7 @@ import type { ToolInvocationContext } from './mcp-runtime.js';
 import { tokensMatch } from './auth.js';
 import { StudioLaunchPreDispatchError } from './studio-instance-manager.js';
 import { HTTP_BODY_LIMIT_BYTES } from './http-body-limits.js';
-import { BROKER_YIELD_PATH } from './broker-lifetime.js';
+import { BROKER_VERSION_HEADER, BROKER_YIELD_PATH } from './broker-lifetime.js';
 import type { BrokerControl } from './broker-lifetime.js';
 import {
   WebSocketStudioTransport,
@@ -1105,8 +1105,8 @@ export function createHttpServer(tools: RobloxStudioTools, bridge: BridgeService
 
   // A newer MCP server asks for the port. Only a broker whose stdio MCP client
   // has gone agrees; one with a client keeps the port, and the asker proxies.
-  app.post(BROKER_YIELD_PATH, (_req, res) => {
-    res.json(broker?.requestYield() ?? { yielding: false, reason: 'mcp_client_attached' });
+  app.post(BROKER_YIELD_PATH, (req, res) => {
+    res.json(broker?.requestYield(req.get(BROKER_VERSION_HEADER)) ?? { yielding: false, reason: 'mcp_client_attached' });
   });
 
 

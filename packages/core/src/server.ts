@@ -98,6 +98,7 @@ export class RobloxStudioMCPServer {
     // other exits with its MCP client as before.
     const lifetime = new BrokerLifetime({
       idleExitMs: runningBehindStdioRelay() ? brokerIdleExitMsFromEnv() : 0,
+      version: this.config.version,
       usage: () => {
         const peers = this.bridge.getPeers();
         return {
@@ -349,7 +350,7 @@ export class RobloxStudioMCPServer {
     try {
       return await listenWithRetry(app, host, port, 1);
     } catch (error) {
-      const reply = await requestBrokerYield(ownerUrl, authToken);
+      const reply = await requestBrokerYield(ownerUrl, authToken, this.config.version);
       if (reply?.yielding === false && reply.reason === 'busy' && reportBusyOwner) {
         console.error(
           `Port ${port} is held by a Studio broker whose MCP client has gone, but it is busy (${reply.busy.join(', ')}); ` +

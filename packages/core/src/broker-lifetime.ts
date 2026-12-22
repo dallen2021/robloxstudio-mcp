@@ -7,7 +7,8 @@
  * and never show up as MCP traffic to that host. The port owner therefore
  * outlives its stdio client while anything still uses it, exits once it has
  * been unused for `idleExitMs`, and hands the port to any MCP server that
- * still has a client (see `requestYield`).
+ * still has a client (see `requestYield`), unless that server is an older build:
+ * Studio's plugin would no longer match the port owner and lose its connection.
  */
 
 /** Default for ROBLOX_STUDIO_BROKER_IDLE_EXIT_MS. */
@@ -16,6 +17,8 @@ export const DEFAULT_BROKER_IDLE_EXIT_MS = 10 * 60_000;
 export const DEFAULT_BROKER_YIELD_DRAIN_MS = 10_000;
 /** Request path a new MCP server uses to take the port from a detached broker. */
 export const BROKER_YIELD_PATH = '/broker/yield';
+/** Request header with the asking server's version. Builds that predate it send none. */
+export const BROKER_VERSION_HEADER = 'x-mcp-server-version';
 
 export interface BrokerUsage {
   /** Studio plugin peers registered with this broker. */
@@ -36,6 +39,7 @@ export type BrokerWork = 'http_requests' | 'studio_requests' | 'tool_jobs' | 'pl
 export type BrokerYieldReply =
   | { yielding: true; drainMs: number }
   | { yielding: false; reason: 'mcp_client_attached' }
+  | { yielding: false; reason: 'older_version' }
   | { yielding: false; reason: 'busy'; busy: BrokerWork[] };
 
 export interface BrokerDescription {
@@ -50,7 +54,7 @@ export interface BrokerDescription {
 export interface BrokerControl {
   /** Marks a client request as started; call the returned function when it ends. */
   beginClientRequest(): () => void;
-  requestYield(): BrokerYieldReply;
+  requestYield(askerVersion?: string): BrokerYieldReply;
   describe(): BrokerDescription;
 }
 
@@ -61,6 +65,8 @@ export interface BrokerLifetimeOptions {
   /** Reads what the broker is doing right now. */
   usage: () => BrokerUsage;
   drainMs?: number;
+  /** This server's version; when set, servers of an older or unknown version never get the port. */
+  version?: string;
   now?: () => number;
   pid?: number;
 }
@@ -79,12 +85,28 @@ export function brokerIdleExitMsFromEnv(env: NodeJS.ProcessEnv = process.env): n
   return value;
 }
 
+/**
+ * True when version `a` is older than `b`. Compares every number in order, so
+ * 3.7.0 < 3.7.0-dallen.1 < 3.7.0-dallen.2 < 3.7.1.
+ */
+export function isOlderVersion(a: string, b: string): boolean {
+  const numbers = (version: string) => (version.match(/\d+/g) ?? []).map(Number);
+  const left = numbers(a);
+  const right = numbers(b);
+  for (let i = 0; i < Math.max(left.length, right.length); i++) {
+    const difference = (left[i] ?? -1) - (right[i] ?? -1);
+    if (difference !== 0) return difference < 0;
+  }
+  return false;
+}
+
 export class BrokerLifetime implements BrokerControl {
   readonly idleExitMs: number;
   readonly drainMs: number;
   private readonly now: () => number;
   private readonly usage: () => BrokerUsage;
   private readonly pid: number;
+  private readonly version?: string;
   private detachedAt?: number;
   private yieldRequestedAt?: number;
   private inFlightClientRequests = 0;
@@ -98,6 +120,7 @@ export class BrokerLifetime implements BrokerControl {
     this.now = options.now ?? Date.now;
     this.usage = options.usage;
     this.pid = options.pid ?? process.pid;
+    this.version = options.version;
   }
 
   get detached(): boolean {
@@ -126,8 +149,11 @@ export class BrokerLifetime implements BrokerControl {
    * progress agrees; the asker proxies meanwhile and asks again later, so the
    * port changes hands only while nothing would be cut short.
    */
-  requestYield(): BrokerYieldReply {
+  requestYield(askerVersion?: string): BrokerYieldReply {
     if (!this.detached) return { yielding: false, reason: 'mcp_client_attached' };
+    if (this.version !== undefined && (askerVersion === undefined || isOlderVersion(askerVersion, this.version))) {
+      return { yielding: false, reason: 'older_version' };
+    }
     if (this.yieldRequestedAt === undefined) {
       const busy = this.workInProgress(this.usage());
       if (busy.length > 0) return { yielding: false, reason: 'busy', busy };
@@ -178,12 +204,16 @@ export class BrokerLifetime implements BrokerControl {
 export async function requestBrokerYield(
   baseUrl: string,
   authToken: string | undefined,
+  version?: string,
   timeoutMs = 2_000,
 ): Promise<BrokerYieldReply | undefined> {
   try {
     const response = await fetch(`${baseUrl}${BROKER_YIELD_PATH}`, {
       method: 'POST',
-      headers: authToken ? { 'X-MCP-Auth': authToken } : {},
+      headers: {
+        ...(authToken ? { 'X-MCP-Auth': authToken } : {}),
+        ...(version ? { [BROKER_VERSION_HEADER]: version } : {}),
+      },
       signal: AbortSignal.timeout(timeoutMs),
     });
     if (!response.ok) return undefined;
@@ -199,6 +229,7 @@ export async function requestBrokerYield(
         : [];
       return { yielding: false, reason: 'busy', busy };
     }
+    if ('reason' in body && body.reason === 'older_version') return { yielding: false, reason: 'older_version' };
     return { yielding: false, reason: 'mcp_client_attached' };
   } catch {
     return undefined;
