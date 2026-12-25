@@ -166,7 +166,7 @@ type ViewportFramesCapture =
   | { success: true; frames: Array<{ capture: RawViewportCaptureOk; atMs: number }> }
   | { success: false; error: string; studioFastPathUnavailable?: string };
 
-export type ScreenshotSequenceOptions = { frames?: number; interval_ms?: number; grid?: boolean };
+export type ScreenshotSequenceOptions = { frames?: number; interval_ms?: number; grid?: boolean; window?: boolean };
 
 // Injection seam so tests can stand in for the host OS helper.
 export type HostWindowCaptureFn = (
@@ -7006,10 +7006,11 @@ export class RobloxStudioTools {
     format?: string,
     quality?: number,
     maxBytes: number = MAX_INLINE_IMAGE_BYTES,
+    fromWindow = false,
   ): Promise<EncodedViewportCapture> {
     const fmt: 'jpeg' | 'png' = format === 'png' ? 'png' : 'jpeg';
     return await this._withViewportQueue(instanceId, async () => {
-      const raw = await this._captureViewportRawNow(instanceId, targetRole, fmt === 'png' ? 'png' : 'rgba8');
+      const raw = await this._captureViewportRawNow(instanceId, targetRole, fmt === 'png' ? 'png' : 'rgba8', fromWindow);
       return raw.success ? this._encodeViewportCapture(raw, fmt, quality, maxBytes) : raw;
     });
   }
@@ -7022,6 +7023,7 @@ export class RobloxStudioTools {
     encoding: 'png' | 'rgba8',
     count: number,
     intervalMs: number,
+    fromWindow = false,
   ): Promise<ViewportFramesCapture> {
     const startedAt = Date.now();
     const frames: Array<{ capture: RawViewportCaptureOk; atMs: number }> = [];
@@ -7029,7 +7031,7 @@ export class RobloxStudioTools {
       const wait = startedAt + index * intervalMs - Date.now();
       if (wait > 0) await sleep(wait);
       const atMs = Date.now() - startedAt;
-      const capture = await this._captureViewportRawNow(instanceId, targetRole, encoding);
+      const capture = await this._captureViewportRawNow(instanceId, targetRole, encoding, fromWindow);
       if (!capture.success) return { ...capture, error: `frame ${index + 1} of ${count}: ${capture.error}` };
       frames.push({ capture, atMs });
     }
@@ -7056,7 +7058,18 @@ export class RobloxStudioTools {
     instanceId: string,
     targetRole: string,
     encoding: 'png' | 'rgba8',
+    fromWindow = false,
   ): Promise<RawViewportCapture> {
+    // dallen fork: Studio's own capture leaves out BillboardGuis with
+    // AlwaysOnTop, so a caller can ask for the composited window. No fallback:
+    // an image without them would look like a missing feature.
+    if (fromWindow) {
+      const host = await this._captureViewportFromHostWindow(instanceId, targetRole);
+      return host.success
+        ? { success: true, response: host.response, hostNote: '' }
+        : { success: false, error: `Window capture failed: ${host.error}` };
+    }
+
     // Native Linux runs Studio under Wine, where Studio's own capture of the
     // play viewport fails or comes back black. When the Studio process is
     // known, grab its X11 window first and use Studio's capture as the fallback.
@@ -7562,7 +7575,7 @@ export class RobloxStudioTools {
     const targetRole = clientRole ?? 'edit';
 
     if (frames === 1 && !sequence.grid) {
-      const capture = await this._captureViewportImage(instanceId, targetRole, fmt, quality);
+      const capture = await this._captureViewportImage(instanceId, targetRole, fmt, quality, undefined, sequence.window === true);
       if (!capture.success) {
         return this._textResult({ error: capture.error, studioFastPathUnavailable: capture.studioFastPathUnavailable });
       }
@@ -7595,7 +7608,7 @@ export class RobloxStudioTools {
     // sheet is re-encoded in the requested format anyway.
     const encoding = sequence.grid || fmt === 'jpeg' ? 'rgba8' : 'png';
     const captured = await this._withViewportQueue(instanceId, () =>
-      this._captureViewportFramesNow(instanceId, targetRole, encoding, frames, intervalMs));
+      this._captureViewportFramesNow(instanceId, targetRole, encoding, frames, intervalMs, sequence.window === true));
     if (!captured.success) {
       return this._textResult({ error: captured.error, studioFastPathUnavailable: captured.studioFastPathUnavailable });
     }

@@ -358,6 +358,7 @@ export const TOOL_HANDLERS: Record<string, ToolHandler> = {
     frames: body.frames,
     interval_ms: body.interval_ms,
     grid: body.grid,
+    window: body.window,
   }),
   capture_video: (tools, body) => tools.captureVideo({
     action: body.action,

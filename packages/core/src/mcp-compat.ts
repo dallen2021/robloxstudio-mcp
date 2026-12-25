@@ -73,6 +73,7 @@ MCP clients abandon a call after their own timeout, and the caller then cannot t
 capture_screenshot returns the 3D viewport for the edit view or, during a playtest, the client view.
 
 - frames=N with interval_ms (default 500) captures a timed sequence: at most 16 frames within 20 seconds. grid=true returns them as one numbered contact sheet; without grid each frame is a separate image. The text item lists each frame's atMs offset.
+- BillboardGuis with AlwaysOnTop (name tags, health bars, prompts) are missing from a normal capture even when they work. Pass window=true to see them: it grabs the Studio window through the OS and crops it to the viewport.
 - To review motion, use capture_video where it can record (FFmpeg on the MCP host); it captures real motion. A contact sheet is a cheap short sample that works everywhere.
 - Take simulate_mouse_input coordinates from a single-frame capture, never from a contact sheet.
 

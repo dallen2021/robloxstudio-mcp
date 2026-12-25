@@ -1691,6 +1691,10 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           type: 'boolean',
           description: 'Return the frames as one numbered contact sheet.'
         },
+        window: {
+          type: 'boolean',
+          description: 'Grab the Studio window, cropped. Needed to see AlwaysOnTop BillboardGuis; normal captures omit them.'
+        },
         instance_id: {
           type: 'string',
           description: 'Studio process ID when ambiguous.'

@@ -354,10 +354,10 @@ describe('HTTP Server', () => {
       const captureScreenshot = jest.fn(async () => ({ content: [] }));
       const fakeTools = { captureScreenshot } as unknown as RobloxStudioTools;
 
-      await TOOL_HANDLERS.capture_screenshot(fakeTools, { frames: 4, interval_ms: 250, grid: true });
+      await TOOL_HANDLERS.capture_screenshot(fakeTools, { frames: 4, interval_ms: 250, grid: true, window: true });
 
       expect(captureScreenshot).toHaveBeenLastCalledWith(undefined, undefined, undefined, {
-        frames: 4, interval_ms: 250, grid: true,
+        frames: 4, interval_ms: 250, grid: true, window: true,
       });
     });
 

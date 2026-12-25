@@ -419,6 +419,22 @@ describe('capture_screenshot host window fallback', () => {
     expect(isUniformFrame(decoded.rgba, decoded.width, decoded.height)).toBe(true);
   });
 
+  test('window=true reads the window without asking Studio, and never falls back', async () => {
+    const markerState = { shown: false };
+    let works = true;
+    const hostCapture = jest.fn(async (): Promise<HostCaptureResult> => works
+      ? { ok: true, capture: { identity: { ...windowIdentity }, width: 400, height: 200, title: 't', rgba: studioWindow(400, 200, viewport, markerState.shown) } }
+      : { ok: false, error: 'window is gone' });
+    const { tools, request } = makeTools(hostCapture, studioThatReturnsBlackPlayFrames(markerState));
+
+    const shot = await tools.captureScreenshot('instance:test', 'png', undefined, { window: true });
+    expect(JSON.parse((shot.content[0] as { text: string }).text).source).toBe('host-window');
+    works = false;
+    const failed = await tools.captureScreenshot('instance:test', 'png', undefined, { window: true });
+    expect(JSON.parse((failed.content[0] as { text: string }).text).error).toContain('window is gone');
+    expect(request.mock.calls.every(([endpoint]) => endpoint === '/api/capture-markers')).toBe(true);
+  });
+
   test('prepares the default host helper before opening the marker transaction', async () => {
     Object.defineProperty(process, 'platform', { value: 'darwin' });
     const markerState = { shown: false };
