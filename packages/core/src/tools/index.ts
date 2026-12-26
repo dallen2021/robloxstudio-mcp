@@ -116,6 +116,8 @@ type RawImageCaptureResponse = {
   height?: number;
   nativeWidth?: number;
   nativeHeight?: number;
+  viewportWidth?: number;
+  viewportHeight?: number;
   screenWidth?: number;
   screenHeight?: number;
   data?: string;
@@ -485,6 +487,35 @@ function resampleCaptureToDeviceScreen(response: RawImageCaptureResponse): RawIm
     nativeHeight: screenHeight,
     data: resampled.rgba.toString('base64'),
   };
+}
+
+// CaptureService returns display pixels, twice the viewport on a Retina Mac,
+// while simulate_mouse_input reads viewport pixels. Fits the image to the
+// viewport so a point read off it can be clicked as it is.
+function fitCaptureToViewport(response: RawImageCaptureResponse): { response: RawImageCaptureResponse; note: string } {
+  const unchanged = { response, note: '' };
+  const { width, height, viewportWidth, viewportHeight } = response;
+  // A squeezed simulator screen is resampled by its own rule below.
+  if (response.error || response.screenWidth || !width || !height || !viewportWidth || !viewportHeight || !response.data) {
+    return unchanged;
+  }
+  const nativeW = response.nativeWidth ?? width;
+  const nativeH = response.nativeHeight ?? height;
+  if (Math.abs(nativeW - viewportWidth) <= 1 && Math.abs(nativeH - viewportHeight) <= 1) return unchanged;
+  const scaleX = nativeW / viewportWidth;
+  const scaleY = nativeH / viewportHeight;
+  if (Math.abs(scaleX - scaleY) > 0.02 * Math.max(scaleX, scaleY)) {
+    return {
+      response,
+      note: ` Warning: the viewport is ${viewportWidth}x${viewportHeight} and this image is not a plain scale of it, ` +
+        `so do not take simulate_mouse_input coordinates from it.`,
+    };
+  }
+  const fitted = resampleCaptureToDeviceScreen({ ...response, screenWidth: viewportWidth, screenHeight: viewportHeight });
+  if (!fitted) return unchanged;
+  delete fitted.screenWidth;
+  delete fitted.screenHeight;
+  return { response: fitted, note: ` Fitted from ${nativeW}x${nativeH} display pixels to the ${viewportWidth}x${viewportHeight} viewport.` };
 }
 
 // An aborted signal rejects with its reason at once, so cancelled waits stop polling.
@@ -7092,6 +7123,7 @@ export class RobloxStudioTools {
     // after the playtest stops), while the same call in the play client peer
     // completes. So the request follows targetRole, which is already the
     // rendering peer: 'edit' when idle, 'client-N' during a playtest.
+    let fitNote = '';
     let response = await this._callSingle(
       '/api/capture-studio',
       { encoding },
@@ -7129,6 +7161,8 @@ export class RobloxStudioTools {
           error?: string;
           screenWidth?: number;
           screenHeight?: number;
+          viewportWidth?: number;
+          viewportHeight?: number;
         };
         if (begin.error) {
           response = { error: begin.error };
@@ -7136,7 +7170,10 @@ export class RobloxStudioTools {
           response = { error: 'Screenshot capture failed: no content id returned from client.' };
         } else {
           response = await this._callSingle('/api/capture-read', { contentId: begin.contentId }, 'edit', instanceId) as RawImageCaptureResponse;
-          // Only the client DM can measure its simulated screen; the edit DM reads pixels.
+          // Only the client DM can measure its viewport and simulated screen; the edit DM reads pixels.
+          if (!response.error) {
+            response = { ...response, viewportWidth: begin.viewportWidth, viewportHeight: begin.viewportHeight };
+          }
           if (!response.error && begin.screenWidth && begin.screenHeight) {
             response = { ...response, screenWidth: begin.screenWidth, screenHeight: begin.screenHeight };
           }
@@ -7146,6 +7183,7 @@ export class RobloxStudioTools {
         response = await this._callSingle('/api/capture-screenshot', {}, 'edit', instanceId) as RawImageCaptureResponse;
       }
       response.source ??= 'CaptureService';
+      ({ response, note: fitNote } = fitCaptureToViewport(response));
     }
 
     // Studio-side capture can come back unusable for the play viewport even
@@ -7218,6 +7256,8 @@ export class RobloxStudioTools {
     if (response.width === undefined || response.height === undefined) {
       return { success: false, error: 'Screenshot response missing dimensions.', studioFastPathUnavailable };
     }
+    // A host window grab replaces the CaptureService image, so its note goes too.
+    if (response.source === 'CaptureService') hostNote += fitNote;
     return { success: true, response, hostNote, studioFastPathUnavailable, ...(deviceScreen ? { deviceScreen } : {}) };
   }
 

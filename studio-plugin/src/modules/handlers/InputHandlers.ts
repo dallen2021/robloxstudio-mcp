@@ -100,6 +100,19 @@ RenderMonitor.onRenderResumed(flushPendingReleases);
 const MOUSE_ACTIONS = new Set(["click", "mouseDown", "mouseUp", "move", "scroll"]);
 const KEY_ACTIONS = new Set(["press", "release", "tap"]);
 
+// VirtualInput reports no failure for a point off the screen, so refuse it here.
+function outsideScreenError(x: number, y: number): string | undefined {
+	const viewport = DeviceScreen.viewportSize();
+	if (viewport === undefined) return undefined;
+	const inside = (size: DeviceScreen.ScreenSize) => x >= 0 && y >= 0 && x < size.width && y < size.height;
+	if (inside(viewport)) return undefined;
+	// Under the Device Simulator input space is the whole device screen, larger than the viewport.
+	const full = DeviceScreen.fullScreenSize();
+	if (full !== undefined && inside(full)) return undefined;
+	const size = full ?? viewport;
+	return `(${x}, ${y}) is outside the ${size.width}x${size.height} viewport, so nothing was sent. x and y are viewport pixels: take a new capture_screenshot and read them off it.`;
+}
+
 function simulateMouseInput(requestData: Record<string, unknown>) {
 	const action = requestData.action as string;
 	const x = requestData.x as number | undefined;
@@ -123,6 +136,11 @@ function simulateMouseInput(requestData: Record<string, unknown>) {
 	// mouseUp is exempt: a held button must always be releasable.
 	const notRendering = RenderMonitor.notRenderingReason();
 	if (notRendering !== undefined && action !== "mouseUp") return { error: notRendering };
+
+	if (action !== "mouseUp") {
+		const outside = outsideScreenError(x, y);
+		if (outside !== undefined) return { error: outside };
+	}
 
 	if (
 		action === "move" &&

@@ -121,3 +121,51 @@ describe('capture_screenshot sequences', () => {
     expect(request).not.toHaveBeenCalled();
   });
 });
+
+describe('capture_screenshot on a Retina display', () => {
+  beforeEach(() => {
+    jest.spyOn(StudioInstanceManager.prototype, 'pendingLaunches').mockResolvedValue([]);
+  });
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  // CaptureService answering with a gradient of the given size, for a 8x4 viewport.
+  const replies = (width: number, height: number) => (endpoint: string): Reply => {
+    if (endpoint === '/api/capture-studio') return { unavailable: 'no fast path' };
+    // The client reports the viewport; the edit peer reads the pixels.
+    if (endpoint === '/api/capture-begin') return { contentId: 'rbxtemp://1', viewportWidth: 8, viewportHeight: 4 };
+    const data = Buffer.from(Array.from({ length: width * height * 4 }, (_, i) => i % 251));
+    return { success: true, encoding: 'rgba8', width, height, nativeWidth: width, nativeHeight: height, data: data.toString('base64') };
+  };
+  const capture = async (width: number, height: number) => {
+    const previous = process.env.ROBLOX_STUDIO_HOST_CAPTURE;
+    process.env.ROBLOX_STUDIO_HOST_CAPTURE = '0';
+    try {
+      const { tools } = setup(replies(width, height));
+      return parse(await tools.captureScreenshot('instance:solo', 'png'));
+    } finally {
+      if (previous === undefined) delete process.env.ROBLOX_STUDIO_HOST_CAPTURE;
+      else process.env.ROBLOX_STUDIO_HOST_CAPTURE = previous;
+    }
+  };
+
+  test('a double-size image comes back at viewport size', async () => {
+    const body = await capture(16, 8);
+    expect(body).toMatchObject({ width: 8, height: 4 });
+    expect(body.message).toContain('Fitted from 16x8 display pixels to the 8x4 viewport');
+    expect(body.message).not.toContain('Device Simulator');
+  });
+
+  test('a viewport-size image is left alone', async () => {
+    const body = await capture(8, 4);
+    expect(body).toMatchObject({ width: 8, height: 4 });
+    expect(body.message).not.toContain('Fitted');
+  });
+
+  test('an image that is not a scale of the viewport is flagged', async () => {
+    const body = await capture(16, 4);
+    expect(body).toMatchObject({ width: 16, height: 4 });
+    expect(body.message).toContain('do not take simulate_mouse_input coordinates');
+  });
+});

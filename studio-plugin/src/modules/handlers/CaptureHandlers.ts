@@ -328,10 +328,15 @@ function captureStudioFrame(wantPng: boolean): unknown | undefined {
 // Under the Device Simulator the full device screen (input space) differs from
 // the viewport and each capture path renders it differently; the server
 // resamples the image to this size. Must run in the DataModel being rendered.
+// The viewport goes along too: CaptureService hands back display pixels, which
+// on a Retina Mac are twice the viewport pixels that input is read in.
 function withScreenSize<T extends object>(result: T): T {
+	const record = result as Record<string, unknown>;
+	const viewport = viewportSize();
+	record.viewportWidth = viewport?.viewportWidth;
+	record.viewportHeight = viewport?.viewportHeight;
 	const screen = DeviceScreen.squeezedScreenSize();
 	if (screen === undefined) return result;
-	const record = result as Record<string, unknown>;
 	record.screenWidth = screen.width;
 	record.screenHeight = screen.height;
 	return result;

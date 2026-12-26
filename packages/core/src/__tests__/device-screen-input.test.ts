@@ -139,6 +139,27 @@ describe('simulate_mouse_input passes screenshot pixels straight to VirtualInput
   });
 });
 
+describe('simulate_mouse_input refuses points outside the screen', () => {
+  test('doubled Retina coordinates are refused, but a held button can still be released', async () => {
+    const { handlers, sent } = await loadInput({ viewport: [1529, 724], fullScreen: [1529, 724] });
+
+    for (const [x, y] of [[2200, 300], [300, 1000], [-1, 10], [1529, 10]]) {
+      const result = handlers.simulateMouseInput({ action: 'click', x, y });
+      expect(String(result.error)).toContain('outside the 1529x724 viewport');
+    }
+    expect(sent).toEqual([]);
+
+    expect(handlers.simulateMouseInput({ action: 'mouseUp', x: 2200, y: 300 })).toMatchObject({ success: true });
+  });
+
+  test('under the simulator the whole device screen is inside', async () => {
+    const { handlers } = await loadInput(IPHONE_14_LANDSCAPE);
+
+    expect(handlers.simulateMouseInput({ action: 'click', x: 800, y: 180 })).toMatchObject({ success: true });
+    expect(String(handlers.simulateMouseInput({ action: 'click', x: 900, y: 180 }).error)).toContain('843x388');
+  });
+});
+
 describe('move under touch emulation is refused instead of a false success', () => {
   test('simulated touch device with MouseEnabled still true', async () => {
     const { handlers, sent } = await loadInput({ ...IPHONE_14_LANDSCAPE, mouseEnabled: true });
