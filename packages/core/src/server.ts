@@ -15,6 +15,7 @@ import type { ToolDefinition } from './tools/definitions.js';
 import { createToolServer } from './mcp-runtime.js';
 import { BoundedStdioTransport } from './stdio-transport.js';
 import { PlacePinGuard } from './place-pin.js';
+import { texturePackRisk } from './texture-pack-guard.js';
 import { BrokerLifetime, brokerIdleExitMsFromEnv, requestBrokerYield } from './broker-lifetime.js';
 import { runningBehindStdioRelay } from './stdio-relay.js';
 
@@ -230,6 +231,9 @@ export class RobloxStudioMCPServer {
             if (refresh) await refresh;
             return pinGuardResult(undefined, this.pinGuard.filterConnectedInstances(this.bridge));
           }
+          // No texture packs on the personal account (dallen fork). See texture-pack-guard.ts.
+          const packRisk = texturePackRisk(name, args);
+          if (packRisk) throw new Error(packRisk);
           const checked = await this.pinGuard.check(this.bridge, name, args);
           const handler = TOOL_HANDLERS[name];
           if (!handler) throw new Error(`Unknown tool: ${name}`);
