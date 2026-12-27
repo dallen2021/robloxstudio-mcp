@@ -262,6 +262,19 @@ export class MacStudioCloseUnsupportedError extends Error {
   }
 }
 
+/** dallen fork: neither manage_instance nor studio.sh can close a place opened from Roblox on macOS, so don't open one. */
+export class MacCloudPlaceLaunchUnsupportedError extends Error {
+  readonly code = 'cloud_place_launch_unsupported_on_macos';
+  constructor(source: StudioLaunchSource) {
+    super(
+      `manage_instance launch with source="${source}" is refused on macOS, and nothing was opened: neither manage_instance nor ` +
+      'studio.sh could close that window afterwards. Open a local QA copy with tools/studio-background/studio.sh open instead; ' +
+      'to check the published version, use Open Cloud or ask Daniel to join it.',
+    );
+    this.name = 'MacCloudPlaceLaunchUnsupportedError';
+  }
+}
+
 class StudioCloseVerificationError extends Error {
   constructor(message: string, readonly observation: ManagedProcessObservation) {
     super(message);
@@ -1999,6 +2012,10 @@ export class StudioInstanceManager {
   }
 
   async launch(options: StudioLaunchOptions): Promise<ManagedStudioInstance> {
+    const host = (this.platformCapabilities ?? getStudioPlatformCapabilities()).hostPlatform;
+    if (host === 'macos' && (options.source === 'published_place' || options.source === 'place_revision')) {
+      throw new MacCloudPlaceLaunchUnsupportedError(options.source);
+    }
     const previous = this.launchQueue;
     let release!: () => void;
     this.launchQueue = new Promise<void>((resolve) => { release = resolve; });

@@ -1,3 +1,4 @@
+import { detectStudioPlatform } from '../studio-platform.js';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -229,6 +230,20 @@ describe('macOS manage_instance close', () => {
     } finally {
       kill.mockRestore();
       Object.defineProperty(process, 'platform', platform);
+      fs.rmSync(registryDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('macOS manage_instance launch of a place on Roblox', () => {
+  test.each(['published_place', 'place_revision'] as const)('refuses %s before anything opens', async (source) => {
+    const registryDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pin-mac-launch-'));
+    const listStudioProcesses = jest.fn(() => []);
+    try {
+      const manager = new StudioInstanceManager({ registryDir, platformCapabilities: detectStudioPlatform({ platform: 'darwin' }), processAdapter: { currentBootId: () => 'boot', listStudioProcesses } });
+      await expect(manager.launch({ source, placeId: 1, universeId: 2, placeVersion: 3 })).rejects.toThrow('nothing was opened');
+      expect(listStudioProcesses).not.toHaveBeenCalled();
+    } finally {
       fs.rmSync(registryDir, { recursive: true, force: true });
     }
   });

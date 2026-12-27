@@ -588,7 +588,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
         source: {
           type: 'string',
           enum: ['baseplate', 'local_file', 'published_place', 'place_revision'],
-          description: 'Launch source; local_file needs path, published needs place_id.'
+          description: 'Launch source; local_file needs path. Published sources need place_id; refused on macOS.'
         },
         local_place_file: {
           type: 'string',
