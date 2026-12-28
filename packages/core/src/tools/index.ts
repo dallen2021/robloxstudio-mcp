@@ -2972,6 +2972,19 @@ export class RobloxStudioTools {
     );
   }
 
+  private _evalBridgeTimeoutMs(target: string | TargetChoice, timeoutS: number | undefined): number | undefined {
+    if (timeoutS === undefined) return undefined;
+    const rawMs = Math.ceil(timeoutS * 1000);
+    // ClientBroker reserves clamp(remaining * 0.2, 0.25s, 5s) before its own
+    // deadline so its timeout diagnosis reaches the server before the bridge
+    // times out. Add that reserve on top of timeout_s (capped at the bridge
+    // limit) so a client script gets the full timeout_s it asked for.
+    const isClient = typeof target === 'object' ? target.accepts === isClientRole : isClientRole(target);
+    if (!isClient) return Math.min(MAX_OPERATION_WAIT_MS, rawMs);
+    const reserveMs = Math.min(5_000, Math.max(250, Math.ceil(rawMs * 0.25)));
+    return Math.min(MAX_OPERATION_WAIT_MS, rawMs + reserveMs);
+  }
+
   // operation_id binds the one run of `code`; wait_until probes repeat, so they never carry it.
   private async _evalRuntime(
     tool: string,
@@ -2982,24 +2995,38 @@ export class RobloxStudioTools {
     wait: RuntimeWaitOptions,
     signal: AbortSignal | undefined,
   ): Promise<ToolCallResult> {
+    if (wait.timeout_s !== undefined) {
+      if (typeof wait.timeout_s !== 'number' || !Number.isFinite(wait.timeout_s) || wait.timeout_s <= 0 || wait.timeout_s > MAX_WAIT_TIMEOUT_S) {
+        throw new Error(`${tool} timeout_s must be a number above 0 and at most ${MAX_WAIT_TIMEOUT_S}`);
+      }
+    }
     const condition = wait.wait_until;
+    // Key on the target as the caller passed it: an omitted target routes by
+    // instance_id, so it can reach a different peer than an explicit client-N.
+    const requestedTarget = typeof target === 'string' ? target : target.requested;
+    const codeTimeoutMs = this._evalBridgeTimeoutMs(target, wait.timeout_s);
     if (condition === undefined) {
-      return this._textResult(await this._callSingle('/api/eval-runtime', { code }, target, instance_id, undefined, undefined, operation_id));
+      if (wait.timeout_s === undefined) {
+        return this._textResult(await this._callSingle('/api/eval-runtime', { code }, target, instance_id, undefined, undefined, operation_id));
+      }
+      return this._withinResponseBudget(
+        tool,
+        'eval',
+        [instance_id, requestedTarget, code, wait.timeout_s, operation_id],
+        async (jobSignal) => this._textResult(
+          await this._callSingle('/api/eval-runtime', { code }, target, instance_id, codeTimeoutMs, jobSignal, operation_id),
+        ),
+        signal,
+      );
     }
     if (typeof condition !== 'string' || !condition.trim()) {
       throw new Error(`${tool} wait_until must be a non-empty Luau expression or code block`);
     }
     const timeoutS = wait.timeout_s ?? DEFAULT_WAIT_TIMEOUT_S;
-    if (typeof timeoutS !== 'number' || !Number.isFinite(timeoutS) || timeoutS <= 0 || timeoutS > MAX_WAIT_TIMEOUT_S) {
-      throw new Error(`${tool} timeout_s must be a number above 0 and at most ${MAX_WAIT_TIMEOUT_S}`);
-    }
     const pollMs = wait.poll_ms ?? DEFAULT_WAIT_POLL_MS;
     if (!Number.isInteger(pollMs) || pollMs < 50 || pollMs > 10_000) {
       throw new Error(`${tool} poll_ms must be an integer from 50 to 10000`);
     }
-    // Key on the target as the caller passed it: an omitted target routes by
-    // instance_id, so it can reach a different peer than an explicit client-N.
-    const requestedTarget = typeof target === 'string' ? target : target.requested;
     return this._withinResponseBudget(tool, 'wait_until', [instance_id, requestedTarget, code, condition, timeoutS, pollMs, operation_id], async (signal) => {
       const intervalMs = Math.max(pollMs, Math.ceil(timeoutS * 1000 / MAX_WAIT_PROBES));
       const startedAt = Date.now();
@@ -3016,7 +3043,7 @@ export class RobloxStudioTools {
         });
       let codeResult: Record<string, unknown> = {};
       if (code) {
-        const response = await send({ code }, undefined, undefined, operation_id);
+        const response = await send({ code }, codeTimeoutMs, undefined, operation_id);
         if (response.ok !== true) {
           return finish({ ...response, satisfied: false, polls: 0, error: `code failed, so wait_until was not polled: ${String(response.error ?? 'unknown error')}` });
         }

@@ -456,7 +456,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           type: 'number',
           exclusiveMinimum: 0,
           maximum: 300,
-          description: 'Wait limit in seconds; default 20.'
+          description: 'Timeout in seconds; default 20 for wait_until.'
         },
         poll_ms: {
           type: 'integer',
@@ -491,7 +491,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           type: 'number',
           exclusiveMinimum: 0,
           maximum: 300,
-          description: 'Wait limit in seconds; default 20.'
+          description: 'Timeout in seconds; default 20 for wait_until.'
         },
         poll_ms: {
           type: 'integer',

@@ -285,6 +285,180 @@ describe('eval_*_runtime wait_until', () => {
     expect(body).toMatchObject({ requestId, state: 'pending', waitCappedMs: 1000 });
     expect(body.next).toContain('wait_ms up to 1000');
   });
+
+  test('eval_client_runtime with timeout_s=60 passes 65s to bridge (60s after client reserve), returns pending at budget, and delivers the value via get_request_status', async () => {
+    const delayed = Promise.withResolvers<Reply>();
+    const { tools, request } = setup(() => delayed.promise);
+    const caller = new AbortController();
+
+    const first = tools.evalClientRuntime('task.wait(35); return "done"', undefined, 'instance:solo', 'op-long-client', { timeout_s: 60 }, caller.signal);
+    await jest.advanceTimersByTimeAsync(25_000);
+    const pending = parse(await first);
+    expect(pending).toMatchObject({
+      state: 'pending',
+      tool: 'eval_client_runtime',
+      action: 'eval',
+      requestId: expect.stringMatching(/^eval_client_runtime-/),
+    });
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(request.mock.calls[0][2]).toBe('peer:client-1');
+    expect(request.mock.calls[0][3]).toBe(65_000);
+    expect(request.mock.calls[0][5]).toBe('op-long-client');
+
+    // Caller disconnecting after receiving pending must not cancel the running script.
+    caller.abort(new Error('Connection closed'));
+
+    const status = tools.getRequestStatus(pending.requestId, 25_000);
+    await jest.advanceTimersByTimeAsync(10_000);
+    delayed.resolve({ bridge: 'ok', ok: true, result: '"done"', output: ['finished'] });
+    const settled = await status;
+    expect(parse(settled)).toMatchObject({
+      requestId: pending.requestId,
+      state: 'settled',
+      outcome: 'result',
+      result: { bridge: 'ok', ok: true, result: '"done"', output: ['finished'] },
+    });
+    expect(normalizeToolResult(settled, 'modern').isError).toBeUndefined();
+  });
+
+  test('eval_client_runtime with timeout_s=60 returns directly when response budget allows it', async () => {
+    jest.replaceProperty(process, 'env', { ...process.env, ROBLOX_STUDIO_MCP_RESPONSE_BUDGET_MS: '60000' });
+    const delayed = Promise.withResolvers<Reply>();
+    const { tools, request } = setup(() => delayed.promise);
+
+    const call = tools.evalClientRuntime('task.wait(35); return 42', undefined, 'instance:solo', undefined, { timeout_s: 60 });
+    await jest.advanceTimersByTimeAsync(35_000);
+    delayed.resolve({ bridge: 'ok', ok: true, result: '42', output: [] });
+    expect(parse(await call)).toEqual({ bridge: 'ok', ok: true, result: '42', output: [] });
+    expect(request.mock.calls[0][3]).toBe(65_000);
+  });
+
+  test('eval_server_runtime with timeout_s=60 passes 60s to bridge, returns pending at budget, and delivers the value via get_request_status', async () => {
+    const delayed = Promise.withResolvers<Reply>();
+    const { tools, request } = setup(() => delayed.promise);
+
+    const first = tools.evalServerRuntime('task.wait(35); return "srv"', 'instance:solo', undefined, { timeout_s: 60 });
+    await jest.advanceTimersByTimeAsync(25_000);
+    const pending = parse(await first);
+    expect(pending).toMatchObject({ state: 'pending', tool: 'eval_server_runtime', action: 'eval' });
+    expect(request.mock.calls[0][2]).toBe('peer:server');
+    expect(request.mock.calls[0][3]).toBe(60_000);
+
+    const status = tools.getRequestStatus(pending.requestId, 25_000);
+    await jest.advanceTimersByTimeAsync(10_000);
+    delayed.resolve({ bridge: 'ok', ok: true, result: '"srv"', output: [] });
+    const settled = await status;
+    expect(parse(settled)).toMatchObject({
+      requestId: pending.requestId,
+      state: 'settled',
+      outcome: 'result',
+      result: { bridge: 'ok', ok: true, result: '"srv"', output: [] },
+    });
+    expect(normalizeToolResult(settled, 'modern').isError).toBeUndefined();
+  });
+
+  test('a long eval_client_runtime that genuinely times out past timeout_s still reports the timeout error', async () => {
+    const delayed = Promise.withResolvers<Reply>();
+    const { tools } = setup(() => delayed.promise);
+
+    const first = tools.evalClientRuntime('task.wait(90)', undefined, 'instance:solo', undefined, { timeout_s: 60 });
+    await jest.advanceTimersByTimeAsync(25_000);
+    const pending = parse(await first);
+    expect(pending).toMatchObject({ state: 'pending' });
+
+    const status = tools.getRequestStatus(pending.requestId, 25_000);
+    delayed.resolve({ success: false, error: 'client_broker_timeout', message: 'client-1 did not answer /api/eval-runtime within 60.0s.' });
+    const settled = await status;
+    expect(parse(settled)).toMatchObject({
+      requestId: pending.requestId,
+      state: 'settled',
+      outcome: 'result',
+      result: { success: false, error: 'client_broker_timeout' },
+    });
+    expect(normalizeToolResult(settled, 'modern').isError).toBe(true);
+  });
+
+  test('eval_client_runtime with code and wait_until also passes timeout_s to the initial code call', async () => {
+    const { tools, request } = setup((_endpoint, data) => isProbe(data.code)
+      ? { bridge: 'ok', ok: true, result: 'Ttrue', output: [] }
+      : { bridge: 'ok', ok: true, result: 'ok', output: [] });
+
+    const call = tools.evalClientRuntime('task.wait(30)', undefined, 'instance:solo', undefined, { wait_until: 'true', timeout_s: 60 });
+    await jest.advanceTimersByTimeAsync(0);
+    expect(parse(await call)).toMatchObject({ satisfied: true, code_result: 'ok' });
+    expect(request.mock.calls[0][3]).toBe(65_000);
+  });
+
+  test('eval_client_runtime caps bridge timeout at 300000ms and rejects invalid timeout_s even without wait_until', async () => {
+    const { tools, request } = setup(() => ({ bridge: 'ok', ok: true, result: '1', output: [] }));
+    await tools.evalClientRuntime('return 1', undefined, 'instance:solo', undefined, { timeout_s: 300 });
+    expect(request.mock.calls[0][3]).toBe(300_000);
+
+    await expect(tools.evalClientRuntime('return 1', undefined, 'instance:solo', undefined, { timeout_s: 301 }))
+      .rejects.toThrow(/timeout_s must be a number above 0 and at most 300/);
+    await expect(tools.evalServerRuntime('return 1', 'instance:solo', undefined, { timeout_s: 0 }))
+      .rejects.toThrow(/timeout_s must be a number above 0 and at most 300/);
+  });
+
+  test('end-to-end through BridgeService: client script settling at 35s delivers its value and server script past timeout_s still times out', async () => {
+    const bridge = new BridgeService();
+    bridge.registerPeer({
+      peerId: 'peer:server', transportPeerId: 'peer:server', instanceId: 'instance:solo', role: 'server',
+      placeId: 1, placeName: 'Place', dataModelName: 'Place', isRunning: true,
+    });
+    bridge.registerPeer({
+      peerId: 'peer:client-1', transportPeerId: 'peer:server', instanceId: 'instance:solo', role: 'client-1',
+      placeId: 1, placeName: 'Place', dataModelName: 'Place', isRunning: true,
+    });
+    const tools = new RobloxStudioTools(bridge);
+
+    // Client script with timeout_s=60 gets 65000ms on the wire (60s after ClientBroker's 5s reserve)
+    // and survives past both 25s (response budget) and 30s (default bridge timeout).
+    const clientCall = tools.evalClientRuntime('task.wait(35); return 99', undefined, 'instance:solo', undefined, { timeout_s: 60 });
+    await Promise.resolve();
+    const clientClaim = bridge.claimNextRequestForTransport('peer:server', 'socket-1');
+    expect(clientClaim).not.toBeNull();
+    expect(clientClaim!.remainingMs).toBe(65_000);
+
+    await jest.advanceTimersByTimeAsync(25_000);
+    const clientPending = parse(await clientCall);
+    expect(clientPending).toMatchObject({ state: 'pending', tool: 'eval_client_runtime', action: 'eval' });
+
+    const clientStatus = tools.getRequestStatus(clientPending.requestId, 25_000);
+    await jest.advanceTimersByTimeAsync(10_000);
+    bridge.settleTransportResponse('peer:server', clientClaim!.requestId, { bridge: 'ok', ok: true, result: '99', output: [] }, undefined, 'success');
+    const clientSettled = await clientStatus;
+    expect(parse(clientSettled)).toMatchObject({
+      requestId: clientPending.requestId,
+      state: 'settled',
+      outcome: 'result',
+      result: { bridge: 'ok', ok: true, result: '99', output: [] },
+    });
+    expect(normalizeToolResult(clientSettled, 'modern').isError).toBeUndefined();
+
+    // Server script with timeout_s=40 that never answers times out at 40s (not 30s).
+    const serverCall = tools.evalServerRuntime('task.wait(90)', 'instance:solo', undefined, { timeout_s: 40 });
+    await Promise.resolve();
+    const serverClaim = bridge.claimNextRequestForTransport('peer:server', 'socket-1');
+    expect(serverClaim).not.toBeNull();
+    expect(serverClaim!.remainingMs).toBe(40_000);
+
+    await jest.advanceTimersByTimeAsync(25_000);
+    const serverPending = parse(await serverCall);
+    expect(serverPending).toMatchObject({ state: 'pending', tool: 'eval_server_runtime', action: 'eval' });
+
+    const serverStatus = tools.getRequestStatus(serverPending.requestId, 25_000);
+    await jest.advanceTimersByTimeAsync(10_000); // t=35s: still running (past old 30s default!)
+    await jest.advanceTimersByTimeAsync(5_000);  // t=40s: real timeout fires
+    const serverSettled = await serverStatus;
+    expect(parse(serverSettled)).toMatchObject({
+      requestId: serverPending.requestId,
+      state: 'settled',
+      outcome: 'error',
+      error: 'request_timeout',
+    });
+    expect(normalizeToolResult(serverSettled, 'modern').isError).toBe(true);
+  });
 });
 
 describe('playtest lifecycle response budget', () => {
