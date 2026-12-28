@@ -116,4 +116,6 @@ Deployed `3.7.0-dallen.2` on 2026-12-22 at 09:35 UTC (runaway-script guard, back
 
 Deployed `3.7.0-dallen.1` on 2026-12-14 at 18:09 UTC (server build + `MCPPlugin.rbxmx` in `~/Documents/Roblox/Plugins`; rollback: dist backup `tmp/pre-3.7.0-20261214T180936Z`, plugin backup `~/Documents/Roblox/plugin-backups/Plugins-20261214T180936Z`) and live-checked with a scratch place (`pin_place`, `get_project_structure`, `execute_luau`). Studios opened before then keep the 3.6.0 plugin and are rejected until reopened.
 
+Long runtime scripts (bf7a1a2) put in place at 20261228T194953Z under the same version, server only (the plugin is unchanged). `eval_client_runtime` and `eval_server_runtime` now honour `timeout_s` without `wait_until`; past the response budget they return `state=pending`, collected with `get_request_status`. It runs in each session's own server, so a session gets it when it starts its own. Tested offline, not yet in a real playtest (cmp_c9c783db84ac4fc3). Previous server files: `tmp/pre-eval-timeout-20261228T194953Z`.
+
 Texture pack guard (03d1070) put in place on 2026-12-27 at about 15:34 UTC under the same version, server only (the plugin is unchanged). It runs in each session's own server, so a session gets it when it starts its own. Previous server file: `tmp/pre-packguard-20261227T153409Z/index.js`.
