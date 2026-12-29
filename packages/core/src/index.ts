@@ -1,5 +1,13 @@
 export { RobloxStudioMCPServer } from './server.js';
 export type { ServerConfig } from './server.js';
+export { startStdioRelayIfNeeded } from './stdio-relay.js';
+export {
+  BrokerLifetime,
+  DEFAULT_BROKER_IDLE_EXIT_MS,
+  brokerIdleExitMsFromEnv,
+  requestBrokerYield,
+} from './broker-lifetime.js';
+export type { BrokerControl, BrokerDescription, BrokerUsage, BrokerYieldReply } from './broker-lifetime.js';
 export { createHttpServer, listenWithRetry } from './http-server.js';
 export type { RobloxStudioHttpApp } from './http-server.js';
 export {
@@ -50,6 +58,7 @@ export type {
   CreatorInfo,
   VotingInfo,
   ThumbnailResponse,
+  AssetPrivacy,
   AssetUploadRequest,
   AssetOperationResponse,
   AssetVersionInfo,
@@ -57,3 +66,4 @@ export type {
 } from './opencloud-client.js';
 export { createPluginInstaller } from './plugin-installer.js';
 export type { PluginInstallOptions } from './plugin-installer.js';
+export { PlacePinGuard, PinViolationError, parsePinKeys, keyMatchesPlace } from './place-pin.js';

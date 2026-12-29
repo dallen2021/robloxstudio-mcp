@@ -7,14 +7,16 @@ import { WebSocketServer } from 'ws';
 import { toNodeHandler } from '@modelcontextprotocol/node';
 import { MAX_SCRIPT_EDITS, RobloxStudioTools } from './tools/index.js';
 import type { ScriptEdit } from './tools/index.js';
-import { BridgeService, isValidOperationId, MAX_OPERATION_WAIT_MS, MultiplayerGroupInUseError, RequestFailure, RoutingFailure } from './bridge-service.js';
-import type { PublicStudioInstance, PublicStudioPeer, RegisterPeerResult } from './bridge-service.js';
+import { BridgeService, isValidOperationId, MAX_OPERATION_WAIT_MS, MultiplayerGroupInUseError, PRIMARY_PROXY_FEATURES, RequestFailure, RoutingFailure } from './bridge-service.js';
+import type { PluginVersionRejection, PublicStudioInstance, PublicStudioPeer, RegisterPeerResult } from './bridge-service.js';
 import type { ToolDefinition } from './tools/definitions.js';
 import { createToolHttpHandler, normalizeToolResult, publicToolErrorBody } from './mcp-runtime.js';
 import type { ToolInvocationContext } from './mcp-runtime.js';
 import { tokensMatch } from './auth.js';
 import { StudioLaunchPreDispatchError } from './studio-instance-manager.js';
 import { HTTP_BODY_LIMIT_BYTES } from './http-body-limits.js';
+import { BROKER_VERSION_HEADER, BROKER_YIELD_PATH } from './broker-lifetime.js';
+import type { BrokerControl } from './broker-lifetime.js';
 import {
   WebSocketStudioTransport,
   MAX_ACTIVE_STUDIO_SOCKETS,
@@ -74,12 +76,13 @@ const TOOL_PROXY_ENDPOINTS: Record<string, readonly string[]> = {
   ],
   get_runtime_logs: ['/api/get-runtime-logs'],
   capture_script_profiler: ['/api/capture-script-profiler'],
-  capture_micro_profiler: ['/api/capture-micro-profiler'],
+  capture_micro_profiler: ['/api/capture-micro-profiler', '/api/micro-profiler-read', '/api/micro-profiler-release'],
   breakpoints: ['/api/breakpoints'],
   insert_asset: ['/api/insert-asset'],
   generate_model: ['/api/generate-model'],
   preview_asset: ['/api/preview-asset'],
   capture_screenshot: ['/api/capture-studio', '/api/capture-screenshot', '/api/capture-begin', '/api/capture-read', '/api/capture-markers'],
+  capture_video: ['/api/capture-markers'],
   simulate_mouse_input: ['/api/simulate-mouse-input'],
   simulate_keyboard_input: ['/api/simulate-keyboard-input'],
   get_memory_breakdown: ['/api/get-memory-breakdown'],
@@ -87,7 +90,10 @@ const TOOL_PROXY_ENDPOINTS: Record<string, readonly string[]> = {
   export_rbxm: ['/api/export-rbxm'],
   import_rbxm: ['/api/import-rbxm'],
   find_and_replace_in_scripts: ['/api/find-and-replace-in-scripts'],
+  get_simulation_state: ['/api/get-network-simulation-state', '/api/get-device-simulator-state'],
+  get_device_simulator_state: ['/api/get-device-simulator-state'],
   manage_monetization: ['/api/place-info'],
+  manage_experience: ['/api/place-info'],
 };
 
 type PassiveStudioPeer = Omit<PublicStudioPeer, 'peerId'>;
@@ -233,7 +239,10 @@ export const TOOL_HANDLERS: Record<string, ToolHandler> = {
   }, body.instance_id),
   get_instance_properties: (tools, body) => tools.getInstanceProperties(body.instancePath, body.excludeSource, body.instance_id),
   get_project_structure: (tools, body) => tools.getProjectStructure(body.path, body.maxDepth, body.scriptsOnly, body.instance_id),
-  set_properties: (tools, body) => tools.setProperties(body.instancePath, body.properties, body.instance_id, body.operation_id),
+  set_properties: (tools, body) => tools.setProperties(body.instancePath, body.properties, body.instance_id, body.operation_id, {
+    atomic: body.atomic,
+    dryRun: body.dryRun,
+  }),
   grep_scripts: (tools, body, context) => tools.grepScripts(body.pattern, {
     caseSensitive: body.caseSensitive,
     usePattern: body.usePattern,
@@ -248,21 +257,31 @@ export const TOOL_HANDLERS: Record<string, ToolHandler> = {
     const { startLine, endLine } = optionalLineRange(body, 'get_script_source');
     return tools.getScriptSource(body.instancePath, startLine, endLine, body.instance_id);
   },
-  set_script_source: (tools, body) => tools.setScriptSource(body.instancePath, body.source, body.instance_id),
+  set_script_source: (tools, body) => tools.setScriptSource(body.instancePath, body.source, body.instance_id, body.operation_id, body.expected_revision),
   edit_script_lines: (tools, body) => tools.editScriptLines(body.instancePath, scriptEditsFromBody(body), {
     expectedRevision: body.expected_revision,
     dryRun: body.dry_run,
   }, body.instance_id, body.operation_id),
-  insert_script_lines: (tools, body) => tools.insertScriptLines(body.instancePath, body.afterLine, body.newContent, body.instance_id),
+  insert_script_lines: (tools, body) => tools.insertScriptLines(
+    body.instancePath, body.afterLine, body.newContent, body.instance_id, body.operation_id, body.expected_revision,
+  ),
   delete_script_lines: (tools, body) => {
     const { startLine, endLine } = requiredClosedLineRange(body, 'delete_script_lines');
-    return tools.deleteScriptLines(body.instancePath, startLine, endLine, body.instance_id);
+    return tools.deleteScriptLines(body.instancePath, startLine, endLine, body.instance_id, body.operation_id, body.expected_revision);
   },
   get_attributes: (tools, body) => tools.getAttributes(body.instancePath, body.instance_id),
   selection: (tools, body) => tools.selection(body.action, body, body.instance_id),
-  execute_luau: (tools, body) => tools.executeLuau(body.code, body.target, body.instance_id, body.operation_id),
-  eval_server_runtime: (tools, body) => tools.evalServerRuntime(body.code, body.instance_id),
-  eval_client_runtime: (tools, body) => tools.evalClientRuntime(body.code, body.target, body.instance_id),
+  execute_luau: (tools, body) => tools.executeLuau(body.code, body.target, body.instance_id, body.operation_id, body.timeout_s),
+  eval_server_runtime: (tools, body, context) => tools.evalServerRuntime(body.code, body.instance_id, body.operation_id, {
+    wait_until: body.wait_until,
+    timeout_s: body.timeout_s,
+    poll_ms: body.poll_ms,
+  }, context?.signal),
+  eval_client_runtime: (tools, body, context) => tools.evalClientRuntime(body.code, body.target, body.instance_id, body.operation_id, {
+    wait_until: body.wait_until,
+    timeout_s: body.timeout_s,
+    poll_ms: body.poll_ms,
+  }, context?.signal),
   set_network_profile: (tools, body) => tools.setNetworkProfile(body.profile, body.target, body.overrides, body.instance_id),
   get_simulation_state: (tools, body) => tools.getSimulationState(body.include, body.target, body.instance_id),
   reset_simulation_state: (tools, body) => tools.resetSimulationState(body.target, body.network, body.deviceSimulator, body.instance_id),
@@ -271,8 +290,14 @@ export const TOOL_HANDLERS: Record<string, ToolHandler> = {
   capture_device_matrix: (tools, body) => tools.captureDeviceMatrix(body.entries, body.target, body.format, body.quality, body.settleSeconds, body.restoreAfter, body.instance_id),
   manage_instance: (tools, body) => tools.manageInstance(body),
   manage_monetization: (tools, body) => tools.manageMonetization(body, body.instance_id),
-  solo_playtest: (tools, body) => tools.soloPlaytest(body.action, body.mode, body.timeout, body.instance_id),
-  multiplayer_playtest: (tools, body) => tools.multiplayerPlaytest(body.action, body.numPlayers, body.target, body.testArgs, body.value, body.timeout, body.instance_id),
+  manage_experience: (tools, body) => tools.manageExperience(body, body.instance_id),
+  solo_playtest: (tools, body, context) => tools.soloPlaytest(
+    body.action, body.mode, body.timeout, body.instance_id, body.ready_timeout_s, context?.signal,
+  ),
+  multiplayer_playtest: (tools, body, context) => tools.multiplayerPlaytest(
+    body.action, body.numPlayers, body.target, body.testArgs, body.value, body.timeout, body.instance_id, body.ready_timeout_s,
+    context?.signal,
+  ),
   get_runtime_logs: (tools, body, context) => tools.getRuntimeLogs(body.instance_id, body.multiplayer_group_id, body.cursor, body.cursor_by_instance, body.tail, body.filter, context?.signal),
   capture_script_profiler: (tools, body) => tools.captureScriptProfiler(body.target, {
     duration_ms: body.duration_ms,
@@ -285,31 +310,40 @@ export const TOOL_HANDLERS: Record<string, ToolHandler> = {
     output_path: body.output_path,
   }, body.instance_id),
   capture_micro_profiler: (tools, body) => tools.captureMicroProfiler(body.target, {
+    action: body.action,
     duration_ms: body.duration_ms,
+    input_path: body.input_path,
     focus: body.focus,
     filter: body.filter,
     max_timers: body.max_timers,
     min_total_us: body.min_total_us,
     include_idle: body.include_idle,
     include_gpu: body.include_gpu,
-    max_events: body.max_events,
-    frame_window: body.frame_window,
+    spike_frames: body.spike_frames,
+    start_frame: body.start_frame,
+    end_frame: body.end_frame,
     max_groups: body.max_groups,
     max_timers_per_group: body.max_timers_per_group,
+    max_related_timers: body.max_related_timers,
     summary_output_path: body.summary_output_path,
     baseline_path: body.baseline_path,
     baseline: body.baseline,
     baseline_label: body.baseline_label,
     current_label: body.current_label,
     max_comparison_rows: body.max_comparison_rows,
+    include_comparison_index: body.include_comparison_index,
     output_path: body.output_path,
   }, body.instance_id),
   breakpoints: (tools, body) => tools.breakpoints(body.action, body, body.target, body.instance_id),
   get_connected_instances: (tools) => tools.getConnectedInstances(),
+  read_datastore: (tools, body) => tools.readDatastore(body.universeId, body.datastoreName, body.key, body.scope),
+  list_datastore_keys: (tools, body) => tools.listDatastoreKeys(body.universeId, body.datastoreName, body.scope, body.prefix, body.limit, body.cursor),
+  // pin_place is per stdio process (server.ts handles it before this table); over HTTP it is a no-op error.
+  pin_place: async () => { throw new Error('pin_place only applies to a stdio session (set ROBLOX_STUDIO_PLACE on that process)'); },
   search_assets: (tools, body) => tools.searchAssets(body.assetType, body.query, body.maxResults, body.sortBy, body.robloxCreatedOnly),
   get_asset_details: (tools, body) => tools.getAssetDetails(body.assetId),
   get_asset_thumbnail: (tools, body) => tools.getAssetThumbnail(body.assetId, body.size),
-  insert_asset: (tools, body) => tools.insertAsset(body.assetId, body.parentPath, body.position, body.instance_id),
+  insert_asset: (tools, body) => tools.insertAsset(body.assetId, body.parentPath, body.position, body.instance_id, body.operation_id),
   generate_model: (tools, body) => tools.generateModel(body, body.instance_id),
   preview_asset: (tools, body) => tools.previewAsset(
     body.assetId,
@@ -319,14 +353,31 @@ export const TOOL_HANDLERS: Record<string, ToolHandler> = {
     body.includeAudio,
     body.maxAudioPreviews,
   ),
-  upload_asset: (tools, body) => tools.uploadAsset(body.filePath, body.assetType, body.displayName, body.description, body.userId, body.groupId),
-  capture_screenshot: (tools, body) => tools.captureScreenshot(body.instance_id, body.format, body.quality),
+  upload_asset: (tools, body) => tools.uploadAsset(body.filePath, body.assetType, body.displayName, body.description, body.userId, body.groupId, body.assetPrivacy),
+  capture_screenshot: (tools, body) => tools.captureScreenshot(body.instance_id, body.format, body.quality, {
+    frames: body.frames,
+    interval_ms: body.interval_ms,
+    grid: body.grid,
+    window: body.window,
+  }),
+  capture_video: (tools, body) => tools.captureVideo({
+    action: body.action,
+    duration_ms: body.duration_ms,
+    fps: body.fps,
+    output_path: body.output_path,
+    frames: body.frames,
+    input_path: body.input_path,
+    start_ms: body.start_ms,
+    end_ms: body.end_ms,
+  }, body.instance_id),
   simulate_mouse_input: (tools, body) => tools.simulateMouseInput(body.action, body.x, body.y, body.button, body.wheel, body.target, body.instance_id),
   simulate_keyboard_input: (tools, body) => tools.simulateKeyboardInput(body.keyCode, body.action, body.duration, body.text, body.target, body.instance_id),
   get_memory_breakdown: (tools, body) => tools.getMemoryBreakdown(body.target, body.tags, body.instance_id),
   get_scene_analysis: (tools, body) => tools.getSceneAnalysis(body.mode, body.target, body.topN, body.raw, body.instance_id),
   export_rbxm: (tools, body) => tools.exportRbxm(body.instance_paths, body.output_path, body.target, body.instance_id),
-  import_rbxm: (tools, body, context) => tools.importRbxm(body.source, body.parent_path, body.target, body.instance_id, context?.signal),
+  import_rbxm: (tools, body, context) => tools.importRbxm(
+    body.source, body.parent_path, body.target, body.instance_id, context?.signal, body.operation_id,
+  ),
   find_and_replace_in_scripts: (tools, body) => tools.findAndReplaceInScripts(body.pattern, body.replacement, {
     caseSensitive: body.caseSensitive,
     usePattern: body.usePattern,
@@ -334,7 +385,8 @@ export const TOOL_HANDLERS: Record<string, ToolHandler> = {
     classFilter: body.classFilter,
     dryRun: body.dryRun,
     maxReplacements: body.maxReplacements,
-  }, body.instance_id),
+    expectedRevisions: body.expected_revisions,
+  }, body.instance_id, body.operation_id),
 };
 
 const MAX_STUDIO_SESSIONS = 256;
@@ -348,7 +400,7 @@ function rejectStudioUpgrade(socket: Duplex, status: number, error: string): voi
   );
 }
 
-export function createHttpServer(tools: RobloxStudioTools, bridge: BridgeService, allowedTools?: Set<string>, serverConfig?: StreamableHttpConfig, security?: HttpSecurityOptions): RobloxStudioHttpApp {
+export function createHttpServer(tools: RobloxStudioTools, bridge: BridgeService, allowedTools?: Set<string>, serverConfig?: StreamableHttpConfig, security?: HttpSecurityOptions, broker?: BrokerControl): RobloxStudioHttpApp {
   // Express cannot know about the lifecycle controls attached below.
   const app = express() as unknown as RobloxStudioHttpApp;
   const allowedProxyEndpoints = allowedTools
@@ -364,7 +416,6 @@ export function createHttpServer(tools: RobloxStudioTools, bridge: BridgeService
   let lastMCPActivity = 0;
   let mcpServerStartTime = 0;
   const proxyInstances = new Set<string>();
-  const rejectedVersionPeers = new Set<string>();
   const studioTransport = new WebSocketStudioTransport(bridge);
   const transportTokens = new Map<string, string>();
   const boundServers = new Set<http.Server>();
@@ -526,7 +577,7 @@ export function createHttpServer(tools: RobloxStudioTools, bridge: BridgeService
     const path = requestPath.toLowerCase().replace(/\/+$/, '');
     return path === '/mcp' || path.startsWith('/mcp/') ||
       path === '/proxy' || path === '/topology' || path === '/request-status' || path === '/unregister-instance-id' ||
-      path === '/create-multiplayer-group' || path === '/remove-multiplayer-group';
+      path === '/create-multiplayer-group' || path === '/remove-multiplayer-group' || path === BROKER_YIELD_PATH;
   };
   app.use((req, res, next) => {
     if (!authToken || !authRequired(req.path)) {
@@ -547,6 +598,18 @@ export function createHttpServer(tools: RobloxStudioTools, bridge: BridgeService
       message: 'Missing or invalid auth token. Send it as "X-MCP-Auth: <token>" or "Authorization: Bearer <token>". ' +
         (security?.authTokenHint ?? 'The token is in ~/.robloxstudio-mcp/auth-token (or ROBLOX_STUDIO_AUTH_TOKEN).'),
     });
+  });
+
+  // -- Broker usage --
+  // Every client request keeps a detached broker alive. Studio plugin
+  // housekeeping does not: connected Studios count through their peers, and a
+  // rejected plugin that keeps retrying /ready must not hold the port forever.
+  const pluginHousekeeping = new Set(['/ready', '/disconnect', '/studio', '/events', '/response', BROKER_YIELD_PATH]);
+  app.use((req, res, next) => {
+    if (broker && !pluginHousekeeping.has(req.path.toLowerCase().replace(/\/+$/, ''))) {
+      res.once('close', broker.beginClientRequest());
+    }
+    next();
   });
 
   app.use(express.json({ limit: HTTP_BODY_LIMIT_BYTES }));
@@ -576,10 +639,47 @@ export function createHttpServer(tools: RobloxStudioTools, bridge: BridgeService
   app.use(handleBodySizeError);
 
 
+  // dallen fork: /health stays tokenless for liveness, but place names, instance
+  // ids and peers are only listed for callers presenting the shared token (or
+  // when ROBLOX_STUDIO_PUBLIC_HEALTH=1 restores upstream behaviour).
+  const publicHealth = ['1', 'true', 'yes'].includes((process.env.ROBLOX_STUDIO_PUBLIC_HEALTH ?? '').trim().toLowerCase());
+  const healthDetailAllowed = (req: express.Request): boolean => {
+    if (!authToken || publicHealth) return true;
+    const headerToken = req.headers['x-mcp-auth'];
+    const bearer = typeof req.headers.authorization === 'string' && req.headers.authorization.startsWith('Bearer ')
+      ? req.headers.authorization.slice('Bearer '.length)
+      : undefined;
+    const provided = typeof headerToken === 'string' && headerToken !== '' ? headerToken : bearer;
+    return provided !== undefined && tokensMatch(provided, authToken);
+  };
+
   app.get('/health', (req, res) => {
     const peers = bridge.getPublicPeers().map(toPassivePeer);
     const instances = bridge.getPublicInstances().map(toPassiveInstance);
     const multiplayerGroups = bridge.getPublicMultiplayerGroups();
+    if (!healthDetailAllowed(req)) {
+      res.json({
+        status: 'ok',
+        service: 'robloxstudio-mcp',
+        serverName: serverConfig?.name ?? 'robloxstudio-mcp',
+        version: serverConfig?.version,
+        serverVersion: serverConfig?.version,
+        capabilities: studioLifecycleCallable ? {
+          studioLifecycle: {
+            protocolVersion: 3,
+            endpoint: '/mcp/manage_instance',
+            hostPlatform: studioLifecycleCapabilities?.hostPlatform,
+          },
+        } : {},
+        pluginConnected: peers.length > 0,
+        instanceCount: instances.length,
+        peerCount: peers.length,
+        mcpServerActive: isMCPServerActive(),
+        broker: broker?.describe(),
+        detail: 'redacted: send X-MCP-Auth for instances and peers',
+      });
+      return;
+    }
     res.json({
       status: 'ok',
       service: 'robloxstudio-mcp',
@@ -608,6 +708,13 @@ export function createHttpServer(tools: RobloxStudioTools, bridge: BridgeService
       activeWebSockets: studioTransport.activeSocketCount,
       studioSocketCapacity: MAX_ACTIVE_STUDIO_SOCKETS,
       streamableHttp: !!serverConfig,
+      // Passive callers never see peer IDs; only the instance needs naming.
+      versionRejections: bridge.getVersionRejections().map((rejection) => {
+        const passive: Partial<PluginVersionRejection> = { ...rejection };
+        delete passive.peerId;
+        return passive;
+      }),
+      broker: broker?.describe(),
     });
   });
 
@@ -688,9 +795,21 @@ export function createHttpServer(tools: RobloxStudioTools, bridge: BridgeService
       return;
     }
     if (pluginVersion !== serverVersion) {
-      if (!rejectedVersionPeers.has(peerId)) {
-        if (rejectedVersionPeers.size >= 256) rejectedVersionPeers.clear();
-        rejectedVersionPeers.add(peerId);
+      const alreadyRejected = bridge.getVersionRejections()
+        .some((rejection) => rejection.peerId === peerId && rejection.instanceId === instanceId);
+      bridge.recordVersionRejection({
+        peerId,
+        instanceId,
+        role,
+        placeId,
+        placeName,
+        dataModelName,
+        pluginVersion,
+        pluginVariant,
+        serverVersion,
+        port: req.socket.localPort,
+      });
+      if (!alreadyRejected) {
         console.error(
           `[plugin-version-rejected] Studio plugin v${pluginVersion} (${pluginVariant}) ` +
           `does not match MCP server v${serverVersion} for ${instanceId}/${role}`,
@@ -886,6 +1005,8 @@ export function createHttpServer(tools: RobloxStudioTools, bridge: BridgeService
     res.json({
       ...bridge.getTopologySnapshot(),
       serverVersion: serverConfig?.version,
+      proxyFeatures: PRIMARY_PROXY_FEATURES,
+      versionRejections: bridge.getVersionRejections(),
     });
   });
 
@@ -981,6 +1102,12 @@ export function createHttpServer(tools: RobloxStudioTools, bridge: BridgeService
       req.removeListener('aborted', abort);
       res.removeListener('close', abort);
     }
+  });
+
+  // A newer MCP server asks for the port. Only a broker whose stdio MCP client
+  // has gone agrees; one with a client keeps the port, and the asker proxies.
+  app.post(BROKER_YIELD_PATH, (req, res) => {
+    res.json(broker?.requestYield(req.get(BROKER_VERSION_HEADER)) ?? { yielding: false, reason: 'mcp_client_attached' });
   });
 
 
@@ -1087,13 +1214,15 @@ export async function listenWithRetry(
         'code' in error &&
         error.code === 'EADDRINUSE'
       ) {
-        console.error(`Port ${port} in use, trying next...`);
+        if (i + 1 < maxAttempts) console.error(`Port ${port} in use, trying next...`);
         continue;
       }
       throw error;
     }
   }
-  throw new Error(`All ports ${startPort}-${startPort + maxAttempts - 1} are in use. Stop some MCP server instances and retry.`);
+  throw new Error(maxAttempts === 1
+    ? `Port ${startPort} is in use.`
+    : `All ports ${startPort}-${startPort + maxAttempts - 1} are in use. Stop some MCP server instances and retry.`);
 }
 
 function bindPort(app: express.Express, host: string, port: number): Promise<http.Server> {

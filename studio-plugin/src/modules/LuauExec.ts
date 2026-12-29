@@ -24,6 +24,8 @@
 //   - `print("hi")` (no return) failed with "Module code did not return..."
 //   - Returning a table yielded `table: 0xaddr` instead of structured data.
 
+import LuauGuard from "./LuauGuard";
+
 const HttpService = game.GetService("HttpService");
 const LogService = game.GetService("LogService");
 
@@ -31,6 +33,13 @@ interface WrapperResult {
 	ok?: boolean;
 	value?: unknown;
 	output?: defined;
+	abortedByGuard?: boolean;
+}
+
+interface ExecuteOptions {
+	maxRunSeconds?: number;
+	sliceSeconds?: number;
+	maxUnyieldableSeconds?: number;
 }
 
 interface ExecuteResult {
@@ -39,10 +48,21 @@ interface ExecuteResult {
 	output?: string[];
 	error?: string;
 	message?: string;
+	guardWarning?: string;
+	abortedByGuard?: boolean;
 }
 
 const PAYLOAD_INSTANCE_NAME = "__MCPExecLuauPayload";
 const REQUIRE_GENERIC_ERROR = "Requested module experienced an error while loading";
+
+// Runaway guard defaults (dallen fork): 20s active CPU limit fits inside the
+// 30s bridge request timeout (leaving headroom for cooperative yields and
+// ClientBroker reserve), 0.2s slice keeps ordinary bulk edits atomic without
+// yielding, and 4s non-yieldable limit stays well below Studio's 10s dialog.
+const DEFAULT_MAX_RUN_SECONDS = 20;
+const MAX_ALLOWED_RUN_SECONDS = 300;
+const DEFAULT_SLICE_SECONDS = 0.2;
+const DEFAULT_MAX_UNYIELDABLE_SECONDS = 4;
 
 // Number of lines the wrapper emits BEFORE the first line of user code.
 // Used both inside the wrapper (Luau __mcp_LINE_OFFSET) and on the TS side
@@ -50,7 +70,14 @@ const REQUIRE_GENERIC_ERROR = "Requested module experienced an error while loadi
 // code errors report user-relative line numbers instead of the inflated
 // "line 49" the wrapper would otherwise expose. If you reorder buildWrapper's
 // prefix lines, update this constant.
-const WRAPPER_LINE_OFFSET = 84;
+const WRAPPER_LINE_OFFSET = 226;
+
+function clampPositive(value: number | undefined, fallback: number, ceiling: number): number {
+	if (value === undefined || value !== value || value <= 0 || value === math.huge) {
+		return fallback;
+	}
+	return math.min(ceiling, value);
+}
 
 // Count source lines so the wrapper can filter traceback frames that fall
 // outside the user code range (the wrapper's own preamble/postamble lines).
@@ -68,13 +95,24 @@ function luaPatternEscape(s: string): string {
 	return escaped;
 }
 
-function buildWrapper(code: string, payloadInstanceName = PAYLOAD_INSTANCE_NAME): string {
+function buildWrapper(
+	code: string,
+	payloadInstanceName = PAYLOAD_INSTANCE_NAME,
+	options?: ExecuteOptions,
+): string {
 	// If you reorder the prefix lines below, update WRAPPER_LINE_OFFSET to
 	// match the number of lines emitted BEFORE the ${code} substitution.
 	// The constant is mirrored inside the wrapper (__mcp_LINE_OFFSET) and
 	// used by remapPayloadLines on the TS side.
 	const userLines = countLines(code);
 	const payloadPattern = luaPatternEscape(payloadInstanceName);
+	const maxRun = clampPositive(options?.maxRunSeconds, DEFAULT_MAX_RUN_SECONDS, MAX_ALLOWED_RUN_SECONDS);
+	const sliceSec = clampPositive(options?.sliceSeconds, DEFAULT_SLICE_SECONDS, maxRun);
+	const maxUnyieldable = clampPositive(
+		options?.maxUnyieldableSeconds,
+		DEFAULT_MAX_UNYIELDABLE_SECONDS,
+		maxRun,
+	);
 	return `return ((function()
 \tlocal __mcp_traceback
 \tlocal __mcp_remap
@@ -86,6 +124,148 @@ function buildWrapper(code: string, payloadInstanceName = PAYLOAD_INSTANCE_NAME)
 \tlocal __mcp_real_print = print
 \tlocal __mcp_real_warn = warn
 \tlocal __mcp_real_require = require
+\tlocal __mcp_clock = os.clock
+\tlocal __mcp_error = error
+\tlocal __mcp_max = math.max
+\tlocal __mcp_min = math.min
+\tlocal __mcp_floor = math.floor
+\tlocal __mcp_format = string.format
+\tlocal __mcp_running = coroutine.running
+\tlocal __mcp_status = coroutine.status
+\tlocal __mcp_isyieldable = coroutine.isyieldable
+\tlocal __mcp_task_wait = task and task.wait
+\tlocal __mcp_task_defer = task and task.defer
+\tlocal __mcp_root_thread = __mcp_running()
+\tlocal __mcp_MAX_RUN = ${maxRun}
+\tlocal __mcp_SLICE = ${sliceSec}
+\tlocal __mcp_MAX_UNYIELDABLE = __mcp_min(__mcp_MAX_RUN, ${maxUnyieldable})
+\tlocal __mcp_MAX_STRIDE = 8192
+\tlocal __mcp_TARGET_DT = 0.005
+\tlocal __mcp_stride = 1
+\tlocal __mcp_guard_c = 1
+\tlocal __mcp_run_time = 0
+\tlocal __mcp_last_clock = __mcp_clock()
+\tlocal __mcp_slice_start = __mcp_last_clock
+\tlocal __mcp_yielded = false
+\tlocal __mcp_armed = false
+\tlocal __mcp_tripped = nil
+\tlocal __mcp_root_done = false
+\tlocal __mcp_resumption_tripped = nil
+\tlocal __mcp_resumption_thread = nil
+\tlocal function __mcp_canary()
+\t\t__mcp_armed = false
+\t\tif __mcp_root_done then
+\t\t\t__mcp_yielded = true
+\t\t\t__mcp_resumption_tripped = nil
+\t\t\t__mcp_resumption_thread = nil
+\t\t\t__mcp_guard_c = 0
+\t\t\treturn
+\t\tend
+\t\tif not __mcp_yielded and not __mcp_tripped then
+\t\t\t__mcp_run_time += __mcp_max(0, __mcp_clock() - __mcp_last_clock)
+\t\t\t__mcp_yielded = true
+\t\t\t__mcp_guard_c = 0
+\t\tend
+\tend
+\tlocal function __mcp_arm()
+\t\tif not __mcp_armed and __mcp_task_defer then
+\t\t\t__mcp_armed = true
+\t\t\t__mcp_task_defer(__mcp_canary)
+\t\tend
+\tend
+\tlocal function __mcp_trip(reason)
+\t\t__mcp_tripped = reason
+\t\t__mcp_guard_c = 0
+\t\t__mcp_error(reason, 0)
+\tend
+\tlocal function __mcp_trip_resumption(reason)
+\t\t__mcp_resumption_tripped = reason
+\t\t__mcp_guard_c = 0
+\t\t__mcp_error(reason, 0)
+\tend
+\tlocal function __mcp_guard_check()
+\t\tif __mcp_tripped then
+\t\t\t__mcp_guard_c = 0
+\t\t\t__mcp_error(__mcp_tripped, 0)
+\t\tend
+\t\tlocal now = __mcp_clock()
+\t\tif __mcp_root_done then
+\t\t\tlocal cur_thread = __mcp_running()
+\t\t\tlocal prev_dead = __mcp_resumption_thread ~= nil and __mcp_resumption_thread ~= cur_thread and __mcp_status(__mcp_resumption_thread) == "dead"
+\t\t\tif __mcp_yielded or prev_dead then
+\t\t\t\t__mcp_yielded = false
+\t\t\t\t__mcp_resumption_tripped = nil
+\t\t\t\t__mcp_resumption_thread = cur_thread
+\t\t\t\t__mcp_last_clock = now
+\t\t\t\t__mcp_slice_start = now
+\t\t\t\t__mcp_stride = 1
+\t\t\t\t__mcp_guard_c = 1
+\t\t\t\t__mcp_arm()
+\t\t\t\treturn
+\t\t\tend
+\t\t\tif __mcp_resumption_tripped then
+\t\t\t\t__mcp_guard_c = 0
+\t\t\t\t__mcp_error(__mcp_resumption_tripped, 0)
+\t\t\tend
+\t\t\tif __mcp_resumption_thread == nil then
+\t\t\t\t__mcp_resumption_thread = cur_thread
+\t\t\tend
+\t\t\tlocal dt = __mcp_max(0, now - __mcp_last_clock)
+\t\t\t__mcp_last_clock = now
+\t\t\tif now - __mcp_slice_start >= __mcp_MAX_UNYIELDABLE then
+\t\t\t\t__mcp_trip_resumption(__mcp_format("Execution aborted by runaway guard: callback exceeded %.2fs continuous non-yielding time limit. Edits made before the stop are not rolled back.", __mcp_MAX_UNYIELDABLE))
+\t\t\tend
+\t\t\tif dt < 0.0005 then
+\t\t\t\t__mcp_stride = __mcp_min(__mcp_MAX_STRIDE, __mcp_stride * 4)
+\t\t\telse
+\t\t\t\t__mcp_stride = __mcp_max(1, __mcp_min(__mcp_MAX_STRIDE, __mcp_floor(__mcp_stride * (__mcp_TARGET_DT / dt))))
+\t\t\tend
+\t\t\t__mcp_guard_c = __mcp_stride
+\t\t\treturn
+\t\tend
+\t\tif __mcp_yielded then
+\t\t\t__mcp_yielded = false
+\t\t\t__mcp_last_clock = now
+\t\t\t__mcp_slice_start = now
+\t\t\tif __mcp_run_time >= __mcp_MAX_RUN then
+\t\t\t\t__mcp_trip(__mcp_format("Execution aborted by runaway guard: exceeded %.2fs running time limit. Pass timeout_s (up to %d) to execute_luau for a legitimately long job. Edits made before the stop are not rolled back.", __mcp_MAX_RUN, ${MAX_ALLOWED_RUN_SECONDS}))
+\t\t\tend
+\t\t\t__mcp_stride = 1
+\t\t\t__mcp_guard_c = 1
+\t\t\t__mcp_arm()
+\t\t\treturn
+\t\tend
+\t\tlocal dt = __mcp_max(0, now - __mcp_last_clock)
+\t\t__mcp_run_time += dt
+\t\t__mcp_last_clock = now
+\t\tif __mcp_run_time >= __mcp_MAX_RUN then
+\t\t\t__mcp_trip(__mcp_format("Execution aborted by runaway guard: exceeded %.2fs running time limit. Pass timeout_s (up to %d) to execute_luau for a legitimately long job. Edits made before the stop are not rolled back.", __mcp_MAX_RUN, ${MAX_ALLOWED_RUN_SECONDS}))
+\t\tend
+\t\tlocal slice = now - __mcp_slice_start
+\t\tif slice >= __mcp_SLICE then
+\t\t\tlocal can_yield = __mcp_task_wait ~= nil and __mcp_running() == __mcp_root_thread and __mcp_isyieldable()
+\t\t\tif can_yield then
+\t\t\t\t__mcp_yielded = true
+\t\t\t\t__mcp_task_wait()
+\t\t\t\tlocal resumed = __mcp_clock()
+\t\t\t\t__mcp_yielded = false
+\t\t\t\t__mcp_last_clock = resumed
+\t\t\t\t__mcp_slice_start = resumed
+\t\t\t\t__mcp_stride = 1
+\t\t\t\t__mcp_guard_c = 1
+\t\t\t\t__mcp_arm()
+\t\t\t\treturn
+\t\t\telseif slice >= __mcp_MAX_UNYIELDABLE then
+\t\t\t\t__mcp_trip(__mcp_format("Execution aborted by runaway guard: exceeded %.2fs non-yieldable running time limit (cannot yield in this context). Pass timeout_s (up to %d) to execute_luau if a higher total limit is needed, or avoid long non-yielding work. Edits made before the stop are not rolled back.", __mcp_MAX_UNYIELDABLE, ${MAX_ALLOWED_RUN_SECONDS}))
+\t\t\tend
+\t\tend
+\t\tif dt < 0.0005 then
+\t\t\t__mcp_stride = __mcp_min(__mcp_MAX_STRIDE, __mcp_stride * 4)
+\t\telse
+\t\t\t__mcp_stride = __mcp_max(1, __mcp_min(__mcp_MAX_STRIDE, __mcp_floor(__mcp_stride * (__mcp_TARGET_DT / dt))))
+\t\tend
+\t\t__mcp_guard_c = __mcp_stride
+\tend
 \tlocal print = function(...)
 \t\t__mcp_real_print(...)
 \t\tlocal args = {...}
@@ -223,7 +403,16 @@ ${code}
 \t\tend
 \t\treturn table.concat(kept, "\\n")
 \tend
+\t__mcp_arm()
 \tlocal ok, errOrValue = xpcall(__mcp_run, __mcp_traceback)
+\tif __mcp_tripped then
+\t\treturn { ok = false, value = __mcp_tripped, output = __mcp_output, abortedByGuard = true }
+\tend
+\t__mcp_root_done = true
+\t__mcp_yielded = true
+\t__mcp_resumption_tripped = nil
+\t__mcp_resumption_thread = nil
+\t__mcp_guard_c = 0
 \treturn { ok = ok, value = errOrValue, output = __mcp_output }
 end)())`;
 }
@@ -341,28 +530,73 @@ function recoverPayloadRequireError(
 	return remapPayloadLines(errMsg, userLines, payloadInstanceName);
 }
 
-function execute(code: string): ExecuteResult {
+function execute(code: string, options?: ExecuteOptions): ExecuteResult {
 	if (!code || code === "") {
 		return { success: false, error: "code is required" };
 	}
-	const wrapped = buildWrapper(code);
 	const userLines = countLines(code);
+	const instrumented = LuauGuard.instrumentLuau(code);
+	const originalWrapped = buildWrapper(code, PAYLOAD_INSTANCE_NAME, options);
+	const guardedWrapped = instrumented.ok
+		? buildWrapper(instrumented.code, PAYLOAD_INSTANCE_NAME, options)
+		: undefined;
+	let guardWarning: string | undefined = instrumented.ok
+		? undefined
+		: `Runaway guard skipped: could not instrument source (${instrumented.reason}); ran original code unchanged.`;
+
+	const runModuleWithFallback = (): WrapperResult => {
+		if (guardedWrapped !== undefined) {
+			const [okGuarded, guardedResult] = pcall(() => runViaModuleScript(guardedWrapped, userLines));
+			if (okGuarded) return guardedResult as unknown as WrapperResult;
+			const [okOrig, origResult] = pcall(() => runViaModuleScript(originalWrapped, userLines));
+			if (okOrig) {
+				guardWarning = `Runaway guard skipped: rewritten code failed to compile (${tostring(guardedResult)}); ran original code unchanged.`;
+				return origResult as unknown as WrapperResult;
+			}
+			guardWarning = undefined;
+			error(origResult, 0);
+		}
+		const [okOrig, origResult] = pcall(() => runViaModuleScript(originalWrapped, userLines));
+		if (okOrig) return origResult as unknown as WrapperResult;
+		guardWarning = undefined;
+		error(origResult, 0);
+	};
 
 	let [success, result] = pcall(() => {
-		const [fn, compileError] = loadstring(wrapped);
-		if (!fn) {
-			if (isLoadstringUnavailable(compileError)) {
-				return runViaModuleScript(wrapped, userLines);
+		if (guardedWrapped !== undefined) {
+			const [fn, compileError] = loadstring(guardedWrapped);
+			if (fn) {
+				return fn() as unknown as WrapperResult;
 			}
-			error(`Compile error: ${remapPayloadLines(tostring(compileError), userLines)}`, 0);
+			if (isLoadstringUnavailable(compileError)) {
+				return runModuleWithFallback();
+			}
+			const [origFn, origCompileError] = loadstring(originalWrapped);
+			if (origFn) {
+				guardWarning = `Runaway guard skipped: rewritten code failed to compile (${remapPayloadLines(tostring(compileError), userLines)}); ran original code unchanged.`;
+				return origFn() as unknown as WrapperResult;
+			}
+			if (isLoadstringUnavailable(origCompileError)) {
+				return runModuleWithFallback();
+			}
+			guardWarning = undefined;
+			error(`Compile error: ${remapPayloadLines(tostring(origCompileError), userLines)}`, 0);
 		}
-		return fn() as unknown as WrapperResult;
+		const [origFn, origCompileError] = loadstring(originalWrapped);
+		if (!origFn) {
+			if (isLoadstringUnavailable(origCompileError)) {
+				return runModuleWithFallback();
+			}
+			guardWarning = undefined;
+			error(`Compile error: ${remapPayloadLines(tostring(origCompileError), userLines)}`, 0);
+		}
+		return origFn() as unknown as WrapperResult;
 	});
 
 	// loadstring can throw (not return nil) when ServerScriptService.
 	// LoadStringEnabled is false; treat that as a second-chance fallback.
 	if (!success && isLoadstringUnavailable(result)) {
-		[success, result] = pcall(() => runViaModuleScript(wrapped, userLines));
+		[success, result] = pcall(() => runModuleWithFallback());
 	}
 
 	if (!success) {
@@ -382,18 +616,38 @@ function execute(code: string): ExecuteResult {
 			success: true,
 			returnValue: r.value !== undefined ? formatReturnValue(r.value) : undefined,
 			output,
-			message: "Code executed successfully",
+			message: guardWarning !== undefined
+				? `Code executed successfully (${guardWarning})`
+				: "Code executed successfully",
+			...(guardWarning !== undefined ? { guardWarning } : {}),
+		};
+	}
+	if (r.abortedByGuard === true) {
+		return {
+			success: false,
+			error: r.value !== undefined ? tostring(r.value) : "(unknown error)",
+			output,
+			message: "Code execution aborted by runaway guard; edits made before the stop are not rolled back.",
+			abortedByGuard: true,
 		};
 	}
 	return {
 		success: false,
 		error: r.value !== undefined ? tostring(r.value) : "(unknown error)",
 		output,
-		message: "Code execution failed",
+		message: guardWarning !== undefined
+			? `Code execution failed (${guardWarning})`
+			: "Code execution failed",
+		...(guardWarning !== undefined ? { guardWarning } : {}),
 	};
 }
 
 export = {
+	DEFAULT_MAX_RUN_SECONDS,
+	DEFAULT_MAX_UNYIELDABLE_SECONDS,
+	DEFAULT_SLICE_SECONDS,
+	MAX_ALLOWED_RUN_SECONDS,
+	WRAPPER_LINE_OFFSET,
 	buildWrapper,
 	countLines,
 	execute,
