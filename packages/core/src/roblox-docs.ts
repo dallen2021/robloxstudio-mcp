@@ -22,10 +22,15 @@ const MAX_DOC_CHARS = 50_000;
 interface CacheEntry {
   fetchedAt: number;
   content?: string;
+  sections?: SectionRange[];
   notFound?: boolean;
 }
 
 const cache = new Map<string, CacheEntry>();
+// Parallel tool calls may ask for different sections of one page. Share only
+// the download. A failed request must leave the next call free to retry.
+const pendingPages = new Map<string, Promise<string>>();
+let pendingCatalog: Promise<DocRecommendation[]> | undefined;
 let catalogCache: { fetchedAt: number; pages: DocRecommendation[] } | undefined;
 
 export function isDocCategory(value: string): value is DocCategory {
@@ -108,7 +113,11 @@ async function fetchDocCatalog(): Promise<DocRecommendation[]> {
   if (catalogCache && Date.now() - catalogCache.fetchedAt <= CACHE_TTL_MS) {
     return catalogCache.pages;
   }
+  pendingCatalog ??= downloadCatalog().finally(() => { pendingCatalog = undefined; });
+  return pendingCatalog;
+}
 
+async function downloadCatalog(): Promise<DocRecommendation[]> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
   let html: string;
@@ -191,7 +200,14 @@ export async function fetchRobloxDoc(category: DocCategory, name: string): Promi
     if (cached.notFound) throw new DocNotFoundError(category, name);
     return cached.content!;
   }
+  const pending = pendingPages.get(key);
+  if (pending) return pending;
+  const request = downloadPage(category, name, key).finally(() => { pendingPages.delete(key); });
+  pendingPages.set(key, request);
+  return request;
+}
 
+async function downloadPage(category: DocCategory, name: string, key: string): Promise<string> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
   try {
@@ -221,41 +237,54 @@ export async function fetchRobloxDoc(category: DocCategory, name: string): Promi
   }
 }
 
-/** List the `## `-level section headings of a reference page. */
-export function listSections(markdown: string): string[] {
-  const sections: string[] = [];
-  for (const line of markdown.split('\n')) {
-    const match = line.match(/^##\s+(.+?)\s*$/);
-    if (match) sections.push(match[1]);
-  }
-  return sections;
+interface SectionRange {
+  title: string;
+  start: number;
+  end: number;
 }
 
-/**
- * Extract one `## `-level section (heading through the line before the next
- * `## ` or `# ` heading), matched case-insensitively. Returns undefined when
- * the section does not exist.
- */
-export function extractSection(markdown: string, section: string): string | undefined {
-  const lines = markdown.split('\n');
+// Keep offsets into the cached string. A heading inside a fenced example
+// belongs to that example, even when a shorter fence appears within it.
+function indexSections(markdown: string): SectionRange[] {
+  const ranges: SectionRange[] = [];
+  let fence = '';
+  let current: SectionRange | undefined;
+  for (const line of markdown.matchAll(/^[^\r\n]+/gm)) {
+    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line[0]);
+    if (fence) {
+      if (marker && marker[1].startsWith(fence) && !marker[2].trim()) fence = '';
+      continue;
+    }
+    if (marker && !(marker[1][0] === '`' && marker[2].includes('`'))) {
+      fence = marker[1];
+      continue;
+    }
+    const heading = /^(#{1,2})\s+(.+?)\s*$/.exec(line[0]);
+    if (!heading) continue;
+    if (current) current.end = line.index;
+    current = undefined;
+    if (heading[1] === '##') {
+      current = { title: heading[2], start: line.index, end: markdown.length };
+      ranges.push(current);
+    }
+  }
+  return ranges;
+}
+
+function readSection(markdown: string, ranges: SectionRange[], section: string): string | undefined {
   const wanted = section.trim().toLowerCase();
-  let start = -1;
-  for (let i = 0; i < lines.length; i++) {
-    const match = lines[i].match(/^##\s+(.+?)\s*$/);
-    if (match && match[1].toLowerCase() === wanted) {
-      start = i;
-      break;
-    }
-  }
-  if (start === -1) return undefined;
-  let end = lines.length;
-  for (let i = start + 1; i < lines.length; i++) {
-    if (/^##?\s+/.test(lines[i])) {
-      end = i;
-      break;
-    }
-  }
-  return lines.slice(start, end).join('\n').trimEnd();
+  const range = ranges.find(entry => entry.title.toLowerCase() === wanted);
+  return range && markdown.slice(range.start, range.end).trimEnd();
+}
+
+/** List the level-two section headings of a reference page. */
+export function listSections(markdown: string): string[] {
+  return indexSections(markdown).map(entry => entry.title);
+}
+
+/** Return the first matching section up to the next level-one or level-two heading. */
+export function extractSection(markdown: string, section: string): string | undefined {
+  return readSection(markdown, indexSections(markdown), section);
 }
 
 export interface DocResult {
@@ -290,10 +319,12 @@ export async function getRobloxDoc(category: DocCategory, name: string, section?
       throw error;
     }
   }
-  const sections = listSections(markdown);
+  const entry = cacheGet(`${category}/${name}`);
+  const ranges = entry?.content === markdown ? (entry.sections ??= indexSections(markdown)) : indexSections(markdown);
+  const sections = ranges.map(range => range.title);
 
   if (section) {
-    const extracted = extractSection(markdown, section);
+    const extracted = readSection(markdown, ranges, section);
     if (extracted === undefined) {
       throw new Error(
         `Section "${section}" not found in ${category}/${name}. Available sections: ${sections.join(', ') || '(none)'}`
