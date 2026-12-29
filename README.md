@@ -191,11 +191,3 @@ agy mcp add robloxstudio-inspector -- npx -y @chrrxs/robloxstudio-mcp-inspector@
 ---
 
 [Report issues](https://github.com/chrrxs/robloxstudio-mcp/issues) · [Report a security vulnerability](SECURITY.md) · MIT Licensed · Based on [boshyxd/robloxstudio-mcp](https://github.com/boshyxd/robloxstudio-mcp) v2.7.0
-
-### Registry responsiveness
-
-Run `npm run build -w packages/core`, then `node packages/core/scripts/health-latency.mjs`.
-It times 150 new loopback connections to the health route while a status request
-waits on a temporary registry lock. Run once on an idle machine and again during
-a build. Compare p95, the slowest sample and the count at or above 100 ms. The
-fixture uses a fake process adapter and never starts Studio.
