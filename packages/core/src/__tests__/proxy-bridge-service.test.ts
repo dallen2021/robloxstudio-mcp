@@ -74,6 +74,31 @@ describe('ProxyBridgeService', () => {
   beforeEach(() => jest.useFakeTimers());
   afterEach(() => jest.useRealTimers());
 
+  test('stopping a proxy cancels overlapping background polls and ignores late peers', async () => {
+    const replies: Array<(response: Response) => void> = [];
+    const fetchMock = jest.spyOn(globalThis, 'fetch').mockImplementation(
+      () => new Promise<Response>((resolve) => replies.push(resolve)),
+    );
+    const proxy = new ProxyBridgeService('http://primary');
+    const registered = jest.fn();
+    proxy.onPeerRegistered(registered);
+    try {
+      jest.advanceTimersByTime(1000); // First interval poll overlaps the initial discovery.
+      expect(replies).toHaveLength(2);
+      proxy.stop();
+      // Even a transport that resolves after cancellation must not publish.
+      for (const resolve of replies) resolve(jsonResponse(topology()));
+      await proxy.waitForInitialRefresh();
+      expect(registered).not.toHaveBeenCalled();
+      expect(proxy.getPeers()).toEqual([]);
+      for (const [, init] of fetchMock.mock.calls) expect(init?.signal?.aborted).toBe(true);
+      expect(jest.getTimerCount()).toBe(0);
+    } finally {
+      proxy.stop();
+      fetchMock.mockRestore();
+    }
+  });
+
   test('mirrors explicit Peers, Instances, and MultiplayerGroups without collapsing same-place processes', async () => {
     const snapshot = topology();
     const fetchMock = jest.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
