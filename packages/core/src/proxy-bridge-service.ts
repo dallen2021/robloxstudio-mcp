@@ -86,6 +86,7 @@ export class ProxyBridgeService extends BridgeService {
   private cachedVersionRejections: PluginVersionRejection[] = [];
   private readonly initialRefresh: Promise<void>;
   private refreshTimer?: NodeJS.Timeout;
+  private readonly backgroundRefresh = new AbortController();
   private static REFRESH_INTERVAL_MS = 1000;
   private static TOPOLOGY_TIMEOUT_MS = 2_000;
   private topologyGeneration = 0;
@@ -102,9 +103,9 @@ export class ProxyBridgeService extends BridgeService {
     this.proxyInstanceId = randomUUID();
     // Mirror the primary's explicit topology so proxy-mode routing observes
     // every Studio process and Peer without deriving identity from place metadata.
-    this.initialRefresh = this.refreshTopology();
+    this.initialRefresh = this.refreshTopology(this.backgroundRefresh.signal);
     this.refreshTimer = setInterval(
-      () => this.refreshTopology(),
+      () => this.refreshTopology(this.backgroundRefresh.signal),
       ProxyBridgeService.REFRESH_INTERVAL_MS,
     );
   }
@@ -341,6 +342,8 @@ export class ProxyBridgeService extends BridgeService {
   stop(): void {
     clearInterval(this.refreshTimer);
     this.refreshTimer = undefined;
+    // A poll already waiting for the primary must not publish after promotion.
+    this.backgroundRefresh.abort();
   }
 
   // Names the primary in errors for proxy features it predates.
