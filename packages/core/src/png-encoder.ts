@@ -1,4 +1,4 @@
-import { deflateSync } from 'zlib';
+import * as zlib from 'zlib';
 
 const PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 
@@ -10,23 +10,26 @@ for (let n = 0; n < 256; n++) {
 }
 
 function crc32(buf: Buffer): number {
+  // Native in Node 22.2+. Keep the existing loop for the earliest supported 22.x releases.
+  if (typeof zlib.crc32 === 'function') return zlib.crc32(buf);
   let crc = 0xffffffff;
   for (let i = 0; i < buf.length; i++) crc = CRC_TABLE[(crc ^ buf[i]) & 0xff] ^ (crc >>> 8);
   return (crc ^ 0xffffffff) >>> 0;
 }
 
-function writeChunk(type: string, data: Buffer): Buffer {
-  const typeBytes = Buffer.from(type, 'ascii');
-  const length = Buffer.alloc(4);
-  length.writeUInt32BE(data.length);
-  const crcInput = Buffer.concat([typeBytes, data]);
-  const checksum = Buffer.alloc(4);
-  checksum.writeUInt32BE(crc32(crcInput));
-  return Buffer.concat([length, typeBytes, data, checksum]);
+function writeChunk(png: Buffer, offset: number, type: string, data: Buffer): number {
+  png.writeUInt32BE(data.length, offset);
+  png.write(type, offset + 4, 4, 'ascii');
+  data.copy(png, offset + 8);
+  const end = offset + 8 + data.length;
+  png.writeUInt32BE(crc32(png.subarray(offset + 4, end)), end);
+  return end + 4;
 }
 
 export function rgbaToPng(rgba: Buffer, width: number, height: number): Buffer {
-  if (width <= 0 || height <= 0) throw new Error(`Invalid PNG dimensions: ${width}x${height}`);
+  if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width <= 0 || height <= 0) {
+    throw new Error(`Invalid PNG dimensions: ${width}x${height}`);
+  }
   const expected = width * height * 4;
   if (rgba.length < expected) throw new Error(`Buffer too small: got ${rgba.length}, need ${expected}`);
   const stride = width * 4;
@@ -45,10 +48,12 @@ export function rgbaToPng(rgba: Buffer, width: number, height: number): Buffer {
   ihdr[11] = 0; // filter
   ihdr[12] = 0; // interlace
 
-  return Buffer.concat([
-    PNG_SIGNATURE,
-    writeChunk('IHDR', ihdr),
-    writeChunk('IDAT', deflateSync(filtered)),
-    writeChunk('IEND', Buffer.alloc(0)),
-  ]);
+  // Write each payload once. The CRC covers the type and data already in the output.
+  const idat = zlib.deflateSync(filtered);
+  const png = Buffer.alloc(PNG_SIGNATURE.length + 3 * 12 + ihdr.length + idat.length);
+  PNG_SIGNATURE.copy(png);
+  const afterHeader = writeChunk(png, PNG_SIGNATURE.length, 'IHDR', ihdr);
+  const afterData = writeChunk(png, afterHeader, 'IDAT', idat);
+  writeChunk(png, afterData, 'IEND', Buffer.alloc(0));
+  return png;
 }
