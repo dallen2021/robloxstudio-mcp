@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [daniel/main]
+    branches: [daniel/main, 'sync/**']
   pull_request:
 
 permissions:
