@@ -1,5 +1,6 @@
 import { createHash } from 'crypto';
 import {
+  type BigIntStats,
   existsSync,
   readFileSync,
   readdirSync,
@@ -400,15 +401,19 @@ export function resolveAssistantBundlePath(studioExe?: string): string {
 }
 
 let cachedBundle:
-  | { path: string; modifiedAt: number; size: number; value: BuiltInStudioSkillsBundle }
+  | { path: string; stats: BigIntStats; value: BuiltInStudioSkillsBundle }
   | undefined;
 
 export function loadBuiltInStudioSkills(bundlePath = resolveAssistantBundlePath()): BuiltInStudioSkillsBundle {
-  const stats = statSync(bundlePath);
+  // Installers can preserve both file size and mtime when replacing a bundle.
+  const stats = statSync(bundlePath, { bigint: true });
   if (
     cachedBundle?.path === bundlePath &&
-    cachedBundle.modifiedAt === stats.mtimeMs &&
-    cachedBundle.size === stats.size
+    cachedBundle.stats.dev === stats.dev &&
+    cachedBundle.stats.ino === stats.ino &&
+    cachedBundle.stats.ctimeNs === stats.ctimeNs &&
+    cachedBundle.stats.mtimeNs === stats.mtimeNs &&
+    cachedBundle.stats.size === stats.size
   ) {
     return cachedBundle.value;
   }
@@ -428,7 +433,7 @@ export function loadBuiltInStudioSkills(bundlePath = resolveAssistantBundlePath(
     studioVersion,
     skills,
   };
-  cachedBundle = { path: bundlePath, modifiedAt: stats.mtimeMs, size: stats.size, value };
+  cachedBundle = { path: bundlePath, stats, value };
   return value;
 }
 
