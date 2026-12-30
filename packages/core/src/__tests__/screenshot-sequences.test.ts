@@ -104,7 +104,8 @@ describe('capture_screenshot sequences', () => {
   });
 
   test('reports which frame failed', async () => {
-    // A failed Studio frame otherwise falls back to the real OS window helper.
+    // A failed Studio capture falls back to the host window, which compiles a real
+    // Swift helper on a cold Mac and can outlast the test timeout.
     jest.replaceProperty(process, 'env', { ...process.env, ROBLOX_STUDIO_HOST_CAPTURE: '0' });
     let calls = 0;
     const { tools } = setup(() => (++calls === 2 ? { success: false, error: 'viewport is gone' } : frameReply()));
