@@ -125,6 +125,13 @@ function isNativeLinux(platform: NodeJS.Platform = process.platform): boolean {
 
 export function videoRecordingUnsupportedReason(platform: NodeJS.Platform = process.platform): string | undefined {
   if (platform === 'win32' || platform === 'linux') return undefined;
+  if (platform === 'darwin') {
+    return (
+      'video recording is only implemented on Windows, WSL with Windows interop and Linux/X11 (this is darwin); ' +
+      'on macOS use `tools/studio-background/studio.sh record PLACE.rbxl OUT.mp4 SECONDS [FPS] [CROP]` ' +
+      '(or capture_screenshot for stills)'
+    );
+  }
   return `video recording is only implemented on Windows, WSL with Windows interop and Linux/X11 (this is ${platform}); use capture_screenshot instead`;
 }
 

@@ -288,7 +288,12 @@ describe('video recorder helpers', () => {
     const wsl = jest.spyOn(hostEnvironment, 'detectWslWindowsHost').mockReturnValue(true);
     expect(videoRecordingUnsupportedReason('win32')).toBeUndefined();
     expect(videoRecordingUnsupportedReason('linux')).toBeUndefined();
-    expect(videoRecordingUnsupportedReason('darwin')).toMatch(/only implemented on Windows, WSL with Windows interop and Linux\/X11 \(this is darwin\)/);
+    expect(videoRecordingUnsupportedReason('darwin')).toMatch(
+      /only implemented on Windows, WSL with Windows interop and Linux\/X11 \(this is darwin\)/,
+    );
+    expect(videoRecordingUnsupportedReason('darwin')).toContain(
+      'tools/studio-background/studio.sh record PLACE.rbxl OUT.mp4 SECONDS [FPS] [CROP]',
+    );
     wsl.mockReturnValue(false);
     expect(videoRecordingUnsupportedReason('linux')).toBeUndefined();
     expect(videoRecordingUnsupportedReason('freebsd')).toMatch(/this is freebsd/);
