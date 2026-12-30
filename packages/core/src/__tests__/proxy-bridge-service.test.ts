@@ -74,6 +74,25 @@ describe('ProxyBridgeService', () => {
   beforeEach(() => jest.useFakeTimers());
   afterEach(() => jest.useRealTimers());
 
+  test('releases unread error bodies on failed discovery and status calls', async () => {
+    const cancel = jest.fn(() => Promise.reject(new Error('stream already closed')));
+    const fetchMock = jest.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+      new Response(new ReadableStream({ cancel }), { status: 503 }));
+    const proxy = new ProxyBridgeService('http://primary');
+    try {
+      await proxy.waitForInitialRefresh();
+      await expect(proxy.refreshTopologyForRouting()).rejects.toThrow('Studio topology returned HTTP 503');
+      await expect(proxy.getRequestStatusEverywhere('request-1')).rejects.toThrow('Proxy request status failed (503)');
+      expect(cancel).toHaveBeenCalledTimes(3);
+      fetchMock.mockResolvedValueOnce(jsonResponse(topology()));
+      await proxy.refreshTopologyForRouting();
+      expect(proxy.getPeers()).toHaveLength(2);
+    } finally {
+      proxy.stop();
+      fetchMock.mockRestore();
+    }
+  });
+
   test('stopping a proxy cancels overlapping background polls and ignores late peers', async () => {
     const replies: Array<(response: Response) => void> = [];
     const fetchMock = jest.spyOn(globalThis, 'fetch').mockImplementation(

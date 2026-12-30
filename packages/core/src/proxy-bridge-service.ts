@@ -16,6 +16,12 @@ import { HTTP_BODY_LIMIT_BYTES } from './http-body-limits.js';
 const PROXY_RESPONSE_GRACE_MS = 5_000;
 
 
+// A rejected stream can outlive the polling timeout once its headers arrive.
+// Release it without waiting for EOF or replacing the original HTTP error.
+function discardBody(response: Response): void {
+  void response.body?.cancel().catch(() => undefined);
+}
+
 function parseRequestStatus(value: unknown): RequestStatus {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Proxy returned an invalid request status');
   if (
@@ -151,7 +157,10 @@ export class ProxyBridgeService extends BridgeService {
         headers: this.authHeaders(),
         signal: controller.signal,
       });
-      if (!res.ok) throw new Error(`Studio topology returned HTTP ${res.status}`);
+      if (!res.ok) {
+        discardBody(res);
+        throw new Error(`Studio topology returned HTTP ${res.status}`);
+      }
       const body = (await res.json()) as Partial<TopologySnapshot>;
       controller.signal.throwIfAborted();
       if (
@@ -366,7 +375,10 @@ export class ProxyBridgeService extends BridgeService {
       headers: this.authHeaders(),
       signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     });
-    if (!response.ok) throw new Error(`Proxy request status failed (${response.status})`);
+    if (!response.ok) {
+      discardBody(response);
+      throw new Error(`Proxy request status failed (${response.status})`);
+    }
     const body: unknown = await response.json();
     if (!body || typeof body !== 'object' || !('status' in body)) throw new Error('Proxy returned an invalid request status response');
     if (body.status === null) return undefined;
