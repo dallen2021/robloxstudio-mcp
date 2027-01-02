@@ -111,6 +111,9 @@ describe('capture_screenshot sequences', () => {
     const { tools } = setup(() => (++calls === 2 ? { success: false, error: 'viewport is gone' } : frameReply()));
     const body = parse(await tools.captureScreenshot('instance:solo', 'png', undefined, { frames: 3, interval_ms: 0 }));
     expect(body.error).toContain('frame 2 of 3');
+    expect(body.error).toContain('viewport is gone');
+    expect(body.error).toContain('disabled by ROBLOX_STUDIO_HOST_CAPTURE');
+    expect(calls).toBe(2);
   });
 
   test.each([
