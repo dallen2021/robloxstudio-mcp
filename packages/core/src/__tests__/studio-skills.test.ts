@@ -1,6 +1,7 @@
 import { BridgeService } from '../bridge-service.js';
 import {
   canonicalBuiltInSkillName,
+  loadBuiltInStudioSkills,
   parseBuiltInStudioSkills,
 } from '../studio-skills.js';
 import { RobloxStudioTools } from '../tools/index.js';
@@ -46,7 +47,7 @@ function propChunk(classId: number, name: string, values: string[]): Buffer {
   ]));
 }
 
-function buildFixture(): Buffer {
+function buildFixture(heading = '# Combined document'): Buffer {
   const base = [
     '---',
     'name: docs-search',
@@ -59,7 +60,7 @@ function buildFixture(): Buffer {
     'name: docs-search',
     'description: Find Roblox docs with bundled references.',
     '---',
-    '# Combined document',
+    heading,
   ].join('\n');
   const debug = [
     '---',
@@ -124,6 +125,30 @@ describe('installed Studio skills', () => {
     expect(docs.content).toContain('# Combined document');
     expect(docs.contentSha256).toMatch(/^[a-f0-9]{64}$/);
     expect(canonicalBuiltInSkillName('rbx-debug')).toBe('rbx-debug');
+  });
+
+  test('reloads an installed bundle replaced with the same size and modification time', () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'studio-skills-test-'));
+    try {
+      const bundle = path.join(directory, 'Assistant.rbxm');
+      const next = path.join(directory, 'next.rbxm');
+      const stamp = new Date('2025-01-01T12:00:00Z');
+      fs.writeFileSync(bundle, buildFixture('# Original document'));
+      fs.writeFileSync(next, buildFixture('# Replaced document'));
+      for (const file of [bundle, next]) fs.utimesSync(file, stamp, stamp);
+      expect(fs.statSync(bundle).size).toBe(fs.statSync(next).size);
+
+      const first = loadBuiltInStudioSkills(bundle);
+      expect(loadBuiltInStudioSkills(bundle)).toBe(first);
+      fs.renameSync(next, bundle);
+      const updated = loadBuiltInStudioSkills(bundle);
+      expect(updated.bundleModifiedAt).toBe(first.bundleModifiedAt);
+      expect(updated.bundleSha256).not.toBe(first.bundleSha256);
+      expect(updated.skills.some(skill => skill.content.includes('# Replaced document'))).toBe(true);
+      expect(loadBuiltInStudioSkills(bundle)).toBe(updated);
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
   });
 
   test('rejects non-Roblox binary input', () => {
